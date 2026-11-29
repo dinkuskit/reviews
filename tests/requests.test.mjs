@@ -425,6 +425,54 @@ test("every request and reminder ends with a stop link, and only pressing the bu
   assert.equal((await get(ctx, links(request)[0])).state, "open");
 });
 
+test("the store checks for a stop after claiming a partial-order reminder and before sending it", async (t) => {
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await run(ctx);
+  const [first, remaining] = links(ctx.sent[0]);
+  assert.equal((await post(ctx, fieldsOf(first, { stars: "5" }))).result, "sent");
+  await age(ctx, "a", 8);
+
+  const steps = [];
+  const readStop = ctx.storage.stops.get;
+  const send = ctx.email.send;
+  t.mock.method(ctx.storage.stops, "get", async id => {
+    steps.push(`stop check: ${(await row(ctx, "a")).state}`);
+    return readStop(id);
+  });
+  t.mock.method(ctx.email, "send", async message => {
+    steps.push("sender handoff");
+    return send(message);
+  });
+
+  await run(ctx);
+  assert.deepEqual(steps.slice(-2), ["stop check: reminded", "sender handoff"]);
+  assert.equal(ctx.sent.length, 2);
+  assert.deepEqual(links(ctx.sent[1]).map(link => fieldsOf(link).p), [fieldsOf(remaining).p]);
+  assert.equal((await get(ctx, remaining)).state, "open");
+});
+
+test("a reminder can retry if the final stop-list lookup is unavailable", async t => {
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await run(ctx);
+  await age(ctx, "a", 8);
+  const before = await row(ctx, "a");
+  const readStop = ctx.storage.stops.get;
+  const read = t.mock.method(ctx.storage.stops, "get", async id => {
+    if ((await row(ctx, "a")).state === "reminded") throw new Error("Stop list temporarily unavailable");
+    return readStop(id);
+  });
+
+  await assert.rejects(run(ctx), /Stop list temporarily unavailable/);
+  assert.equal(ctx.sent.length, 1);
+  assert.deepEqual(await row(ctx, "a"), before);
+  read.mock.restore();
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  assert.equal((await row(ctx, "a")).state, "reminded");
+});
+
 test("the reminder carries its own stop link, and a stop link outlives the 60 days of the review links", async () => {
   const ctx = store();
   await put(ctx, "a", order(15));

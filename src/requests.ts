@@ -44,7 +44,7 @@ interface Collection {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number }):
     Promise<{ items: { id: string; data: unknown }[] }>;
   getVersioned(id: string): Promise<{ value: unknown; revision: string } | null>;
-  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: boolean }>;
+  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: true; revision: string } | { applied: false }>;
 }
 const shipped = (ctx: PluginContext) => (ctx.storage as unknown as { shipped: Collection }).shipped;
 const stops = (ctx: PluginContext) => (ctx.storage as unknown as { stops: Collection }).stops;
@@ -286,7 +286,17 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     }
     const secret = newSecret(), remindTries = (order.remindTries ?? 0) + 1;
     const reminded: ShippedOrder = { ...order, state: "reminded", remindedAt: new Date(now).toISOString(), remindKey: await keyOf(secret), remindTries };
-    if (!(await shipped(ctx).compareAndSet(id, stored.revision, reminded)).applied) continue;
+    const claim = await shipped(ctx).compareAndSet(id, stored.revision, reminded);
+    if (!claim.applied) continue;
+    // Preparing the reminder reads each product's review. A buyer can stop in that time.
+    const optedOut = await stopped(ctx, order.email).catch(async error => {
+      await shipped(ctx).compareAndSet(id, claim.revision, order);
+      throw error;
+    });
+    if (optedOut) {
+      await shipped(ctx).compareAndSet(id, claim.revision, { ...order, state: "settled" });
+      continue;
+    }
     try {
       await sender.send(reminderEmail(ctx, id, order, open, secret));
       sent++;
