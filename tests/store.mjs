@@ -22,8 +22,9 @@ function collection() {
     async getVersioned(id) { const row = rows.get(id); return row ? { value: structuredClone(row.data), revision: row.revision } : null; },
     async compareAndSet(id, expected, data) {
       if ((rows.get(id)?.revision ?? null) !== expected) return { applied: false };
-      rows.set(id, { data: structuredClone(data), revision: String(++clock) });
-      return { applied: true };
+      const revision = String(++clock);
+      rows.set(id, { data: structuredClone(data), revision });
+      return { applied: true, revision };
     },
   };
 }
