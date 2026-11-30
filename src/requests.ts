@@ -206,7 +206,9 @@ export function reminderEmail(ctx: PluginContext, id: string, order: ShippedOrde
 export interface RunResult { sent: number; failed: number; reminded: number; reason?: "off" | "no-sender" | "no-address" }
 
 const UNCLEAR_NAMES = new Set(["AbortError", "HookTimeoutError", "TimeoutError"]);
-const UNCLEAR_CODES = new Set(["ABORT_ERR", "ECONNABORTED", "ETIMEDOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"]);
+// Body and header timeouts can fire after the sender has accepted the message.
+// A timeout before the connection opens cannot, so that code is not listed here.
+const UNCLEAR_CODES = new Set(["ABORT_ERR", "ECONNABORTED", "ETIMEDOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"]);
 
 /** The sender's own words, or null when the bridge did not carry a readable refusal. */
 function senderWords(message: string): string | null {
@@ -225,34 +227,74 @@ function senderWords(message: string): string | null {
   return typeof error === "string" ? error : null;
 }
 
-/** A timeout, an abort, or words that do not say the sender refused. The message may already have been accepted. */
+/** `@` is a word boundary, so an address such as timeout@example.test is not the word timeout. */
+function withoutAddresses(text: string): string {
+  return text.replace(/[^\s@<>()"']+@[^\s<>()"']+/g, " ");
+}
+
+interface Thrown {
+  name?: unknown;
+  message?: unknown;
+  code?: unknown;
+  cause?: unknown;
+  syscall?: unknown;
+}
+
+function fields(error: object): { name: string; message: string; code: string; syscall: string; cause: unknown } {
+  const named = error as Thrown;
+  return {
+    name: typeof named.name === "string" ? named.name : "",
+    message: typeof named.message === "string" ? named.message : "",
+    code: typeof named.code === "string" ? named.code : "",
+    syscall: typeof named.syscall === "string" ? named.syscall : "",
+    cause: named.cause,
+  };
+}
+
+/** The attempt never opened a connection, so the sender cannot have accepted the message. */
+function preconnect(error: object): boolean {
+  const { name, message, code, syscall } = fields(error);
+  if (code === "UND_ERR_CONNECT_TIMEOUT" || name === "ConnectTimeoutError") return true;
+  if (code === "ETIMEDOUT" && syscall === "connect") return true;
+  const clean = withoutAddresses(message);
+  return clean.includes("UND_ERR_CONNECT_TIMEOUT") || clean.includes("ConnectTimeoutError") || /(?:^|\b)connect ETIMEDOUT\b/.test(clean);
+}
+
+function preconnectIn(error: unknown, depth: number): boolean {
+  if (depth > 3 || typeof error !== "object" || error === null) return false;
+  if (preconnect(error)) return true;
+  return preconnectIn(fields(error).cause, depth + 1);
+}
+
+/** A timeout, an abort, or words that do not say the sender refused. Addresses in the text are ignored. */
 function textUnclear(text: string): boolean {
-  return /hook timeout after \d+ms/i.test(text)
-    || /\btimed out\b/i.test(text)
-    || /\btimeout\b/i.test(text)
-    || /\baborted?\b/i.test(text)
-    || text.includes("AbortError")
-    || text.includes("HookTimeoutError")
-    || text.includes("TimeoutError");
+  const clean = withoutAddresses(text).replace(/ConnectTimeoutError/g, " ");
+  return /hook timeout after \d+ms/i.test(clean)
+    || /\btimed out\b/i.test(clean)
+    || /\btimeout\b/i.test(clean)
+    || /\baborted?\b/i.test(clean)
+    || clean.includes("AbortError")
+    || clean.includes("HookTimeoutError")
+    || clean.includes("TimeoutError");
 }
 
 /**
  * Whether this throw is not a clear refusal. EmDash's email:deliver deadline races the provider
- * and does not stop it, so the message may already have been accepted.
+ * and does not stop it, so the message may already have been accepted. A connection that never
+ * opens is a refusal. The recipient's address does not decide which one this is.
  */
 function handoffUnclear(error: unknown, depth = 0): boolean {
   if (depth > 3 || typeof error !== "object" || error === null) return true;
-  const named = error as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown };
-  const name = typeof named.name === "string" ? named.name : "";
-  const code = typeof named.code === "string" ? named.code : "";
+  const { name, message, code, cause } = fields(error);
+  // Verified before the words are read, so a quoted address cannot hide a refusal or invent a timeout.
+  if (preconnect(error) || preconnectIn(cause, depth + 1)) return false;
   if (UNCLEAR_NAMES.has(name) || UNCLEAR_CODES.has(code) || textUnclear(name) || textUnclear(code)) return true;
-  const message = typeof named.message === "string" ? named.message : "";
-  if (message.length === 0) return named.cause === undefined ? true : handoffUnclear(named.cause, depth + 1);
-  if (textUnclear(message)) return true;
+  if (message.length === 0) return cause === undefined ? true : handoffUnclear(cause, depth + 1);
   const words = senderWords(message);
+  // The bridge envelope is not the refusal. The sender's error is, with addresses taken out.
   if (words === null || words.length === 0 || words === "Internal error" || textUnclear(words)) return true;
   // A refusal wrapped around an unclear cause is still unclear: the inner outcome may have been accepted.
-  if (named.cause !== undefined && handoffUnclear(named.cause, depth + 1)) return true;
+  if (cause !== undefined && handoffUnclear(cause, depth + 1)) return true;
   return false;
 }
 
@@ -260,9 +302,10 @@ function handoffUnclear(error: unknown, depth = 0): boolean {
  * One hourly run: sends the request for each shipped order whose wait is over, oldest first.
  * An order is marked as asked before its email is handed over, by a write that only lands while it
  * still waits, so two runs at once never email one buyer twice. If the sender refuses the handover
- * the order waits again, and after three refusals it is given up on. A timeout, an abort, or a
- * handover the sender does not refuse leaves the links in place and is not tried again: the message
- * may already have been accepted. What is left of the hour's emails goes to reminders.
+ * the order waits again, and after three refusals it is given up on. The recipient's address does
+ * not decide that, and a connection that never opens is a refusal. A timeout after the connection,
+ * an abort, or a handover the sender does not refuse leaves the links in place and is not tried
+ * again: the message may already have been accepted. What is left of the hour's emails goes to reminders.
  */
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
   if (!(await requestsOn(ctx))) return { sent: 0, failed: 0, reminded: 0, reason: "off" };
@@ -322,7 +365,8 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
  * The reminder half of the hourly run: for each order asked long enough ago, oldest first, one
  * reminder listing the products the buyer has not reviewed. An order is marked as reminded before
  * its email is handed over, as a request is, so two runs at once never remind one buyer twice.
- * A refusal puts it back; a timeout, an abort, or no refusal leaves the reminder's links in place.
+ * A refusal puts it back, including one that quotes the recipient and one from a connection that
+ * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
 async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number }> {
   let sent = 0, failed = 0;
