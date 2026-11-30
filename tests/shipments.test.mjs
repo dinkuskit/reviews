@@ -1,0 +1,182 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import plugin from "../dist/plugin.mjs";
+import { courier, shopper, store } from "./store.mjs";
+
+const DAY = 86_400_000;
+const BOOKMARK = "courier:after:dinkus-commerce:order.shipped";
+const door = plugin.routes["courier/inbox"];
+const deliver = (ctx, items, after, next) => door.handler(courier({ op: "deliver", from: "dinkus-commerce", topic: "order.shipped", items, after, next }), ctx);
+const run = ctx => plugin.hooks.cron.handler({ name: "review-requests", scheduledAt: new Date().toISOString() }, ctx);
+const post = (ctx, input) => plugin.routes.send.handler({ input, request: { url: "", method: "POST", headers: {} } }, ctx);
+const read = async (ctx, name, url) => {
+  const response = await plugin.routes[name].handler(shopper(url), ctx);
+  assert.equal(response.status, 200);
+  return JSON.parse(response.body.value);
+};
+const reviewLinks = message => [...message.text.matchAll(/https:\/\/\S+/g)].map(found => found[0]).filter(url => !url.endsWith("&stop=1"));
+const fieldsOf = (url, more) => {
+  const query = new URL(url).searchParams;
+  return { o: query.get("o"), p: query.get("p"), k: query.get("k"), ...more };
+};
+const sha256 = async text => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+let n = 0;
+/** One courier item. `test` is set only when passed, so an unmarked shipment omits the field. */
+const item = ({ test, email, orderId, name, days = 15 } = {}) => {
+  n += 1;
+  const at = new Date(Date.now() - days * DAY).toISOString();
+  const data = {
+    orderId: orderId ?? `order-${n}`, shippedAt: at, email: email ?? `buyer${n}@example.test`, name: name ?? "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }],
+  };
+  if (test !== undefined) data.test = test;
+  return { id: `order-${n}:shipment-1`, at, data };
+};
+const published = reviews => reviews.map(review => ({ stars: review.stars, name: review.name, verifiedBuyer: review.verifiedBuyer, body: review.body }));
+
+test("a mixed batch keeps the ordinary shipment, advances past the TEST shipment, and publishes only the ordinary review", async () => {
+  const ctx = store();
+  const ordinary = item({ test: false, email: "buyer@example.test", orderId: "order-paid", name: "Sam Taylor" });
+  const practice = item({ test: true, email: "test-buyer@example.test", orderId: "order-test", name: "Test Buyer" });
+  const delivered = await deliver(ctx, [ordinary, practice], null, "2");
+  const kept = await ctx.storage.shipped.get(ordinary.id);
+  const intake = {
+    delivered, bookmark: await ctx.kv.get(BOOKMARK), stored: await ctx.storage.shipped.count(),
+    storedIds: [...ctx.storage.shipped.rows.keys()], keptKeys: kept ? Object.keys(kept).sort() : [], keptTest: kept?.test,
+  };
+  await run(ctx);
+  const sent = [];
+  for (const message of ctx.sent) {
+    const stars = message.to === "test-buyer@example.test" ? "1" : "5";
+    const body = message.to === "test-buyer@example.test" ? "A TEST review" : "Kept coffee hot.";
+    for (const url of reviewLinks(message)) sent.push({ to: message.to, subject: message.subject, ...(await post(ctx, fieldsOf(url, { stars, body, name: "" }))) });
+  }
+  // No link was issued for the TEST shipment. Posting one anyway must not publish.
+  const forged = await post(ctx, { o: practice.id, p: "mug", k: "ab".repeat(32), stars: "1", body: "A TEST review", name: "" });
+  const rating = await read(ctx, "rating", "/rating?product=mug");
+  const list = await read(ctx, "list", "/list?product=mug");
+  assert.deepEqual({
+    ...intake,
+    emails: ctx.sent.map(message => message.to), testEmails: ctx.sent.filter(message => message.to === "test-buyer@example.test").length,
+    sent, forged, rating: rating.rating, listed: published(list.reviews),
+  }, {
+    delivered: { courier: 1, saved: 1, moved: true }, bookmark: "2", stored: 1,
+    storedIds: [ordinary.id], keptKeys: ["email", "lines", "name", "orderId", "receivedAt", "shippedAt", "state"], keptTest: undefined,
+    emails: ["buyer@example.test"], testEmails: 0,
+    sent: [{ to: "buyer@example.test", subject: "How was your order from Camp Store?", ok: true, result: "sent" }],
+    forged: { ok: false, error: { code: "CLOSED" } },
+    rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 },
+    listed: [{ stars: 5, name: "Verified buyer", verifiedBuyer: true, body: "Kept coffee hot." }],
+  });
+});
+
+test("a shipment with test omitted still queues, sends, and publishes", async () => {
+  const ctx = store();
+  const unmarked = item({ email: "buyer@example.test", orderId: "order-unmarked" });
+  assert.equal("test" in unmarked.data, false);
+  const delivered = await deliver(ctx, [unmarked], null, "1");
+  const kept = await ctx.storage.shipped.get(unmarked.id);
+  const intakeKeys = Object.keys(kept).sort();
+  await run(ctx);
+  const [message] = ctx.sent;
+  const [url] = reviewLinks(message);
+  const result = await post(ctx, fieldsOf(url, { stars: "5", body: "Kept coffee hot.", name: "" }));
+  const rating = await read(ctx, "rating", "/rating?product=mug");
+  const list = await read(ctx, "list", "/list?product=mug");
+  assert.deepEqual({
+    delivered, bookmark: await ctx.kv.get(BOOKMARK), stored: await ctx.storage.shipped.count(), intakeKeys,
+    email: message.to, subject: message.subject, result, rating: rating.rating, listed: published(list.reviews),
+  }, {
+    delivered: { courier: 1, saved: 1, moved: true }, bookmark: "1", stored: 1,
+    intakeKeys: ["email", "lines", "name", "orderId", "receivedAt", "shippedAt", "state"],
+    email: "buyer@example.test", subject: "How was your order from Camp Store?", result: { ok: true, result: "sent" },
+    rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 },
+    listed: [{ stars: 5, name: "Verified buyer", verifiedBuyer: true, body: "Kept coffee hot." }],
+  });
+});
+
+test("a batch of only TEST shipments advances the bookmark and keeps nothing", async () => {
+  const ctx = store();
+  const first = item({ test: true, email: "one@example.test", orderId: "order-test-1" });
+  const second = item({ test: true, email: "two@example.test", orderId: "order-test-2" });
+  const delivered = await deliver(ctx, [first, second], null, "4");
+  await run(ctx);
+  for (const message of ctx.sent) for (const url of reviewLinks(message)) await post(ctx, fieldsOf(url, { stars: "1", body: "A TEST review", name: "" }));
+  const rating = await read(ctx, "rating", "/rating?product=mug");
+  const list = await read(ctx, "list", "/list?product=mug");
+  assert.deepEqual({
+    delivered, bookmark: await ctx.kv.get(BOOKMARK), stored: await ctx.storage.shipped.count(),
+    emails: ctx.sent.map(message => message.to), rating: rating.rating, listed: published(list.reviews),
+  }, {
+    delivered: { courier: 1, saved: 0, moved: true }, bookmark: "4", stored: 0,
+    emails: [], rating: null, listed: [],
+  });
+  // The bookmark is a real advance: the next ordinary shipment is still taken.
+  const ordinary = item({ test: false, email: "buyer@example.test", orderId: "order-after" });
+  assert.deepEqual(await deliver(ctx, [ordinary], "4", "5"), { courier: 1, saved: 1, moved: true });
+  assert.equal(await ctx.kv.get(BOOKMARK), "5");
+  await run(ctx);
+  assert.deepEqual(ctx.sent.map(message => message.to), ["buyer@example.test"]);
+});
+
+test("a shipment already stored without a test field still sends and publishes", async () => {
+  const ctx = store();
+  const at = new Date(Date.now() - 15 * DAY).toISOString();
+  await ctx.storage.shipped.put("order-old:shipment-1", {
+    orderId: "order-old", shippedAt: at, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at,
+  });
+  await run(ctx);
+  const [message] = ctx.sent;
+  const result = await post(ctx, fieldsOf(reviewLinks(message)[0], { stars: "5", body: "Kept coffee hot.", name: "" }));
+  const rating = await read(ctx, "rating", "/rating?product=mug");
+  const list = await read(ctx, "list", "/list?product=mug");
+  assert.deepEqual({
+    stored: await ctx.storage.shipped.count(), email: message.to, subject: message.subject, result,
+    rating: rating.rating, listed: published(list.reviews),
+  }, {
+    stored: 1, email: "buyer@example.test", subject: "How was your order from Camp Store?", result: { ok: true, result: "sent" },
+    rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 },
+    listed: [{ stars: 5, name: "Verified buyer", verifiedBuyer: true, body: "Kept coffee hot." }],
+  });
+});
+
+test("a stored shipment marked test true is not emailed and cannot publish", async () => {
+  const ctx = store();
+  const secret = "cd".repeat(32);
+  const at = new Date(Date.now() - 20 * DAY).toISOString();
+  await ctx.storage.shipped.put("test-waiting", {
+    orderId: "order-test-waiting", shippedAt: at, email: "waiting-test@example.test", name: "Test Buyer",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at, test: true,
+  });
+  await ctx.storage.shipped.put("test-asked", {
+    orderId: "order-test-asked", shippedAt: at, email: "asked-test@example.test", name: "Test Buyer",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "asked", receivedAt: at,
+    askedAt: new Date().toISOString(), key: await sha256(secret), test: true,
+  });
+  const ordinaryAt = new Date(Date.now() - 16 * DAY).toISOString();
+  await ctx.storage.shipped.put("ordinary-waiting", {
+    orderId: "order-ordinary", shippedAt: ordinaryAt, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: ordinaryAt,
+  });
+  await run(ctx);
+  const opened = await plugin.routes.write.handler({ input: { o: "test-asked", p: "mug", k: secret }, request: { url: "", method: "POST", headers: {} } }, ctx);
+  const refused = await post(ctx, { o: "test-asked", p: "mug", k: secret, stars: "1", body: "A TEST review", name: "" });
+  const sent = [];
+  for (const message of ctx.sent) {
+    if (message.to !== "buyer@example.test") continue;
+    for (const url of reviewLinks(message)) sent.push(await post(ctx, fieldsOf(url, { stars: "5", body: "Kept coffee hot.", name: "" })));
+  }
+  const rating = await read(ctx, "rating", "/rating?product=mug");
+  const list = await read(ctx, "list", "/list?product=mug");
+  assert.deepEqual({
+    emails: ctx.sent.map(message => message.to), waiting: (await ctx.storage.shipped.get("test-waiting")).state,
+    opened, refused, sent, rating: rating.rating, listed: published(list.reviews),
+  }, {
+    emails: ["buyer@example.test"], waiting: "waiting",
+    opened: { ok: false, error: { code: "CLOSED" } }, refused: { ok: false, error: { code: "CLOSED" } },
+    sent: [{ ok: true, result: "sent" }],
+    rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 },
+    listed: [{ stars: 5, name: "Verified buyer", verifiedBuyer: true, body: "Kept coffee hot." }],
+  });
+});

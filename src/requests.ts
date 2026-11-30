@@ -85,6 +85,10 @@ const ASKED = new Set(["asked", "reminded", "settled"]);
 /** A shipped order as kept, in any of its states; null for a row that is not one. */
 export function kept(value: unknown): ShippedOrder | null {
   if (typeof value !== "object" || value === null) return null;
+  // A row that still carries Commerce's TEST mark is not a buyer's shipment. The request run, the
+  // reminder and the review page all load an order through here, so the row is not emailed and its
+  // link cannot publish a review. A row stored earlier has no test field and is left as it was.
+  if ((value as { test?: unknown }).test === true) return null;
   const row = value as Partial<ShippedOrder>;
   if (typeof row.orderId !== "string" || typeof row.email !== "string" || typeof row.name !== "string" || typeof row.shippedAt !== "string") return null;
   if (!Array.isArray(row.lines) || !STATES.has(row.state as string)) return null;
