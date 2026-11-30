@@ -7,6 +7,14 @@ function collection() {
   return {
     rows,
     async get(id) { return rows.get(id)?.data ?? null; },
+    async getMany(ids) {
+      const found = new Map();
+      for (const id of ids) {
+        const row = rows.get(id);
+        if (row) found.set(id, structuredClone(row.data));
+      }
+      return found;
+    },
     async put(id, data) { rows.set(id, { data: structuredClone(data), revision: String(++clock) }); },
     async delete(id) { return rows.delete(id); },
     async count(where) { return [...rows.values()].filter(row => matches(row.data, where)).length; },

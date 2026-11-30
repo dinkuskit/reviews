@@ -37,6 +37,8 @@ export interface Review {
 
 interface Collection<T> {
   get(id: string): Promise<T | null>;
+  /** Every id in one read. A missing id is absent. */
+  getMany(ids: string[]): Promise<Map<string, T>>;
   put(id: string, data: T): Promise<void>;
   delete(id: string): Promise<boolean>;
   count(where?: Record<string, unknown>): Promise<number>;
@@ -71,6 +73,23 @@ export function review(value: unknown): Review | null {
 
 export async function readReview(ctx: PluginContext, id: string): Promise<Review | null> {
   return review(await reviews(ctx).get(id));
+}
+
+/**
+ * The reviews stored under these ids, in one read. A missing row, or a row that is not a review,
+ * is left out, the same as reading each id on its own.
+ */
+export async function readReviews(ctx: PluginContext, ids: string[]): Promise<Map<string, Review>> {
+  const found = new Map<string, Review>();
+  if (ids.length === 0) return found;
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) if (!seen.has(id)) { seen.add(id); unique.push(id); }
+  for (const [id, value] of await reviews(ctx).getMany(unique)) {
+    const row = review(value);
+    if (row) found.set(id, row);
+  }
+  return found;
 }
 
 export interface Listed { id: string; review: Review }
