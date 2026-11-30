@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertConfinedDirectory } from "../../scripts/registry-release-media.mjs";
 
 const MAX_PLUGIN_BYTES = 131_072;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -66,6 +67,35 @@ function parseArgs(argv) {
   return options;
 }
 
+function pathInside(root, target) {
+  const rel = relative(root, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel;
+}
+
+// `rm` of the output directory must not follow an untrusted path out of the repo.
+export async function resolveReleaseOutput(rootDir, outDir) {
+  if (typeof outDir !== "string" || outDir.length === 0 || outDir.includes("\0")) {
+    throw new Error("Release output directory must stay inside the repository");
+  }
+  const base = await realpath(rootDir);
+  const resolved = resolve(base, outDir);
+  if (pathInside(base, resolved) === null) throw new Error("Release output directory must stay inside the repository");
+  const existing = await lstat(resolved).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
+  if (existing?.isSymbolicLink()) throw new Error("Release output directory must stay inside the repository");
+  if (existing) {
+    const real = await realpath(resolved);
+    if (pathInside(base, real) === null) throw new Error("Release output directory must stay inside the repository");
+  } else {
+    const parent = await realpath(dirname(resolved));
+    if (parent !== base && pathInside(base, parent) === null) {
+      throw new Error("Release output directory must stay inside the repository");
+    }
+  }
+  return resolved;
+}
+
+async function main() {
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const {
   outDir,
@@ -74,7 +104,7 @@ const {
   name: requestedName,
   githubOutput,
 } = parseArgs(process.argv.slice(2));
-const releaseDir = resolve(rootDir, outDir);
+const releaseDir = await resolveReleaseOutput(rootDir, outDir);
 
 const rootPackage = JSON.parse(await readFile(resolve(rootDir, "package.json"), "utf8"));
 // The manifest keeps whole-line `//` comments (why each capability is asked for); JSON.parse needs them gone.
@@ -140,8 +170,9 @@ try {
 
   // The manifest's listing references must survive the isolated release build.
   for (const directory of ["docs/registry-listing", "assets/listing"]) {
+    await assertConfinedDirectory(rootDir, directory);
     await mkdir(dirname(join(tempDir, directory)), { recursive: true });
-    await cp(resolve(rootDir, directory), join(tempDir, directory), { recursive: true });
+    await cp(resolve(rootDir, directory), join(tempDir, directory), { recursive: true, dereference: true });
   }
 
   for (const filename of ["README.md", "LICENSE"]) {
@@ -198,7 +229,7 @@ try {
   await mkdir(releaseDir, { recursive: true });
   for (const directory of ["docs/registry-listing", "assets/listing"]) {
     await mkdir(dirname(join(releaseDir, directory)), { recursive: true });
-    await cp(join(tempDir, directory), join(releaseDir, directory), { recursive: true });
+    await cp(join(tempDir, directory), join(releaseDir, directory), { recursive: true, dereference: true });
   }
 
   const bundleFilename = basename(expectedBundle);
@@ -236,4 +267,9 @@ try {
   );
 } finally {
   await rm(tempDir, { recursive: true, force: true });
+}
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  await main();
 }
