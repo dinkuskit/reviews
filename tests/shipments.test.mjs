@@ -171,11 +171,17 @@ test("a stored shipment marked test true is not emailed and cannot publish", asy
   }
   const rating = await read(ctx, "rating", "/rating?product=mug");
   const list = await read(ctx, "list", "/list?product=mug");
+  const retainedWaiting = await ctx.storage.shipped.get("test-waiting");
+  const retainedAsked = await ctx.storage.shipped.get("test-asked");
   assert.deepEqual({
-    emails: ctx.sent.map(message => message.to), waiting: (await ctx.storage.shipped.get("test-waiting")).state,
+    emails: ctx.sent.map(message => message.to),
+    waiting: retainedWaiting.state, waitingTest: retainedWaiting.test, waitingEmail: retainedWaiting.email, waitingOrder: retainedWaiting.orderId,
+    asked: retainedAsked.state, askedTest: retainedAsked.test, askedEmail: retainedAsked.email, askedOrder: retainedAsked.orderId,
     opened, refused, reviewsBefore, sent, rating: rating.rating, listed: published(list.reviews),
   }, {
-    emails: ["buyer@example.test"], waiting: "waiting",
+    emails: ["buyer@example.test"],
+    waiting: "skipped", waitingTest: true, waitingEmail: "waiting-test@example.test", waitingOrder: "order-test-waiting",
+    asked: "skipped", askedTest: true, askedEmail: "asked-test@example.test", askedOrder: "order-test-asked",
     opened: { ok: false, error: { code: "CLOSED" } }, refused: { ok: false, error: { code: "CLOSED" } }, reviewsBefore: 0,
     sent: [{ ok: true, result: "sent" }],
     rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 },
@@ -185,13 +191,13 @@ test("a stored shipment marked test true is not emailed and cannot publish", asy
 
 /** Past the hourly page of 25, so the ordinary row is not on the first query. */
 const AHEAD = 30;
-const keptTest = async (ctx, state) => {
-  const retained = [];
+const keptTest = async (ctx) => {
+  let kept = 0;
   for (let index = 0; index < AHEAD; index++) {
     const row = await ctx.storage.shipped.get(`test-${index}`);
-    retained.push(row?.test === true && row.state === state && row.email === `test-${index}@example.test`);
+    if (row?.test === true && row.state === "skipped" && row.email === `test-${index}@example.test` && row.orderId === `order-test-${index}`) kept++;
   }
-  return retained.filter(Boolean).length;
+  return kept;
 };
 
 test("30 older stored TEST shipments do not crowd out an ordinary review request", async () => {
@@ -215,7 +221,7 @@ test("30 older stored TEST shipments do not crowd out an ordinary review request
     subjects: ctx.sent.map(message => message.subject),
     stored: await ctx.storage.shipped.count(),
     ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
-    retained: await keptTest(ctx, "waiting"),
+    retained: await keptTest(ctx),
   }, {
     emails: ["buyer@example.test"],
     subjects: ["How was your order from Camp Store?"],
@@ -248,7 +254,7 @@ test("30 older stored TEST reminders do not crowd out an ordinary reminder", asy
     stored: await ctx.storage.shipped.count(),
     ordinary: (await ctx.storage.shipped.get("ordinary-asked")).state,
     reviews: ctx.storage.reviews.rows.size,
-    retained: await keptTest(ctx, "asked"),
+    retained: await keptTest(ctx),
   }, {
     emails: ["buyer@example.test"],
     subjects: ["A reminder: how was your order from Camp Store?"],
@@ -256,5 +262,126 @@ test("30 older stored TEST reminders do not crowd out an ordinary reminder", asy
     ordinary: "reminded",
     reviews: 0,
     retained: AHEAD,
+  });
+});
+
+/** One hourly read is 8 pages of 25. A buyer past that stays unseen for the whole hour. */
+const PAST_CAP = 205;
+const keptRows = async (ctx, count, check = () => true) => {
+  let kept = 0;
+  for (let index = 0; index < count; index++) {
+    const row = await ctx.storage.shipped.get(`test-${index}`);
+    if (row?.test === true && row.state === "skipped" && row.email === `test-${index}@example.test` && row.orderId === `order-test-${index}` && row.name === "Test Buyer" && row.lines?.[0]?.productId === "mug" && check(row)) kept++;
+  }
+  return kept;
+};
+const ticksOf = async (ctx, times) => {
+  const ticks = [];
+  for (let tick = 0; tick < times; tick++) {
+    const before = ctx.sent.length;
+    await run(ctx);
+    ticks.push(ctx.sent.slice(before).map(message => ({ to: message.to, subject: message.subject })));
+  }
+  return ticks;
+};
+const putTest = (ctx, index, at, over = {}) => ctx.storage.shipped.put(`test-${index}`, {
+  orderId: `order-test-${index}`, shippedAt: at, email: `test-${index}@example.test`, name: "Test Buyer",
+  lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at, test: true, ...over,
+});
+
+test("205 older stored TEST shipments cannot block an ordinary review request across hourly runs", async () => {
+  const ctx = store();
+  const ordinaryAt = Date.now() - 15 * DAY;
+  for (let index = 0; index < PAST_CAP; index++) await putTest(ctx, index, new Date(ordinaryAt - (PAST_CAP - index) * 60_000).toISOString());
+  const at = new Date(ordinaryAt).toISOString();
+  await ctx.storage.shipped.put("ordinary-waiting", {
+    orderId: "order-ordinary", shippedAt: at, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at,
+  });
+  const ticks = await ticksOf(ctx, 3);
+  assert.deepEqual({
+    ticks, stored: await ctx.storage.shipped.count(),
+    ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
+    retained: await keptRows(ctx, PAST_CAP, row => row.shippedAt < at),
+  }, {
+    ticks: [[], [{ to: "buyer@example.test", subject: "How was your order from Camp Store?" }], []],
+    stored: PAST_CAP + 1, ordinary: "asked", retained: PAST_CAP,
+  });
+});
+
+test("205 older stored TEST reminders cannot block an ordinary reminder across hourly runs", async () => {
+  const ctx = store();
+  const asked = Date.now() - 8 * DAY;
+  const key = "ab".repeat(32);
+  for (let index = 0; index < PAST_CAP; index++) {
+    const at = new Date(asked - (PAST_CAP - index) * 60_000).toISOString();
+    await putTest(ctx, index, at, { state: "asked", askedAt: at, key });
+  }
+  const at = new Date(asked).toISOString();
+  await ctx.storage.shipped.put("ordinary-asked", {
+    orderId: "order-ordinary", shippedAt: at, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "asked", receivedAt: at, askedAt: at, key,
+  });
+  const ticks = await ticksOf(ctx, 3);
+  assert.deepEqual({
+    ticks, stored: await ctx.storage.shipped.count(),
+    ordinary: (await ctx.storage.shipped.get("ordinary-asked")).state,
+    reviews: ctx.storage.reviews.rows.size,
+    retained: await keptRows(ctx, PAST_CAP, row => row.askedAt < at && row.key === key),
+  }, {
+    ticks: [[], [{ to: "buyer@example.test", subject: "A reminder: how was your order from Camp Store?" }], []],
+    stored: PAST_CAP + 1, ordinary: "reminded", reviews: 0, retained: PAST_CAP,
+  });
+});
+
+test("an ordinary order still inside its wait is asked once that wait is over, after a long TEST prefix", async () => {
+  const ctx = store();
+  const dueAt = Date.now() - 20 * DAY;
+  for (let index = 0; index < PAST_CAP; index++) await putTest(ctx, index, new Date(dueAt - (PAST_CAP - index) * 60_000).toISOString());
+  const waitingAt = new Date(Date.now() - DAY).toISOString();
+  await ctx.storage.shipped.put("ordinary-waiting", {
+    orderId: "order-ordinary", shippedAt: waitingAt, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: waitingAt,
+  });
+  const ticks = await ticksOf(ctx, 3);
+  assert.deepEqual({
+    ticks, ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
+    retained: await keptRows(ctx, PAST_CAP), stored: await ctx.storage.shipped.count(),
+  }, {
+    ticks: [[], [], []], ordinary: "waiting", retained: PAST_CAP, stored: PAST_CAP + 1,
+  });
+  const aged = new Date(dueAt).toISOString();
+  const ordinary = await ctx.storage.shipped.get("ordinary-waiting");
+  await ctx.storage.shipped.put("ordinary-waiting", { ...ordinary, shippedAt: aged });
+  await run(ctx);
+  assert.deepEqual({
+    emails: ctx.sent.map(message => message.to),
+    subjects: ctx.sent.map(message => message.subject),
+    ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
+  }, {
+    emails: ["buyer@example.test"],
+    subjects: ["How was your order from Camp Store?"],
+    ordinary: "asked",
+  });
+});
+
+test("an ordinary order that arrives inside a long stored TEST prefix is still asked", async () => {
+  const ctx = store();
+  const oldest = Date.now() - 40 * DAY;
+  for (let index = 0; index < PAST_CAP; index++) await putTest(ctx, index, new Date(oldest + index * 60_000).toISOString());
+  await run(ctx);
+  const at = new Date(oldest + 200 * 60_000 - 30_000).toISOString();
+  await ctx.storage.shipped.put("ordinary-waiting", {
+    orderId: "order-ordinary", shippedAt: at, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at,
+  });
+  const ticks = await ticksOf(ctx, 2);
+  assert.deepEqual({
+    ticks, stored: await ctx.storage.shipped.count(),
+    ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
+    retained: await keptRows(ctx, PAST_CAP),
+  }, {
+    ticks: [[{ to: "buyer@example.test", subject: "How was your order from Camp Store?" }], []],
+    stored: PAST_CAP + 1, ordinary: "asked", retained: PAST_CAP,
   });
 });

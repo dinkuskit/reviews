@@ -27,8 +27,10 @@ export const LINK_DAYS = 60;
 const RUN_MAX = 25;
 /**
  * Pages of stored rows one run reads while it looks for those emails. A stored TEST shipment is
- * left as it is and takes no email, so the run reads the next page and a full page of them cannot
- * hide a due order. The cap ends the walk when page after page holds nothing to email.
+ * not emailed. After the page walk the run marks each one it saw skipped, so a later hour does
+ * not read it again and a long run of them cannot crowd a buyer out of every hour. The mark waits
+ * until the walk is finished: changing a row while the pages are still being read would shift the
+ * cursor and pass over a buyer. The cap keeps one run to this many reads.
  */
 const SCAN_PAGES = 8;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
@@ -216,6 +218,25 @@ export function reminderEmail(ctx: PluginContext, id: string, order: ShippedOrde
 
 export interface RunResult { sent: number; failed: number; reminded: number; reason?: "off" | "no-sender" | "no-address" }
 
+interface SeenTest { id: string; revision: string; value: Record<string, unknown> }
+
+/** A stored row Commerce marked `test: true`. It is not a buyer's shipment. */
+function retainedTest(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return (value as { test?: unknown }).test === true;
+}
+
+/**
+ * Marks retained TEST shipments skipped once the page walk has finished. The shipment stays
+ * stored, `test` stays true, and the row leaves the waiting and asked reads. No email is sent.
+ */
+async function skipRetainedTests(ctx: PluginContext, rows: readonly SeenTest[]): Promise<void> {
+  for (const row of rows) {
+    if (row.value.test !== true || row.value.state === "skipped") continue;
+    await shipped(ctx).compareAndSet(row.id, row.revision, { ...row.value, state: "skipped" });
+  }
+}
+
 /**
  * Reads one stored state oldest first, a page at a time. `visit` returns true to stop the run
  * (the hour's emails are used, or the next order is still inside its wait). A row `visit` skips
@@ -253,13 +274,18 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   if (!addressed) return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
   const cutoff = now - (await requestDays(ctx)) * DAY_MS;
   let sent = 0, failed = 0;
+  const seen: SeenTest[] = [];
   await walkPages(
     cursor => shipped(ctx).query({ where: { state: "waiting" }, orderBy: { shippedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
     async id => {
       if (sent + failed >= RUN_MAX) return true;
       const stored = await shipped(ctx).getVersioned(id);
+      // A stored TEST shipment is not a buyer's order. Keep reading; it is marked skipped after this walk.
+      if (stored && retainedTest(stored.value)) {
+        seen.push({ id, revision: stored.revision, value: stored.value });
+        return false;
+      }
       const order = stored ? kept(stored.value) : null;
-      // A stored TEST shipment is not a buyer's order. Leave the row, and keep reading.
       if (!stored || !order || order.state !== "waiting") return false;
       // Oldest first, so the first order still inside its wait ends the run.
       if (!(Date.parse(order.shippedAt) <= cutoff)) return true;
@@ -290,6 +316,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       return sent + failed >= RUN_MAX;
     },
   );
+  await skipRetainedTests(ctx, seen);
   const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed);
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
 }
@@ -303,13 +330,18 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
   let sent = 0, failed = 0;
   if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed };
   const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
+  const seen: SeenTest[] = [];
   await walkPages(
     cursor => shipped(ctx).query({ where: { state: "asked" }, orderBy: { askedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
     async id => {
       if (sent + failed >= room) return true;
       const stored = await shipped(ctx).getVersioned(id);
+      // A stored TEST shipment is not a buyer's order. Keep reading; it is marked skipped after this walk.
+      if (stored && retainedTest(stored.value)) {
+        seen.push({ id, revision: stored.revision, value: stored.value });
+        return false;
+      }
       const order = stored ? kept(stored.value) : null;
-      // A stored TEST shipment is not a buyer's order. Leave the row, and keep reading.
       if (!stored || !order || order.state !== "asked" || !order.askedAt) return false;
       if (!(Date.parse(order.askedAt) <= cutoff)) return true;
       const late = Date.parse(order.askedAt) < cutoff - LATE_DAYS * DAY_MS;
@@ -337,6 +369,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       return sent + failed >= room;
     },
   );
+  await skipRetainedTests(ctx, seen);
   return { sent, failed };
 }
 
