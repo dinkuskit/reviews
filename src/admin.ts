@@ -3,7 +3,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { courierState } from "./inbox.js";
 import { FILTERS, listPage, reviewPage, type Filter, type Toast } from "./pages.js";
 import { ensureRequestsTask, requestState, saveRequestSettings, DAYS_MAX, REMIND_DAYS_MAX } from "./requests.js";
-import { approveFirst, countReviews, listReviews, readReview, setApproveFirst, setReply, setStatus, REPLY_MAX, type Status } from "./reviews.js";
+import { approveFirst, countReviews, listReviews, readReview, refreshRating, setApproveFirst, setReply, setStatus, REPLY_MAX, type Status } from "./reviews.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Reviews. */
 const EDITOR = 40;
@@ -98,6 +98,18 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
     const id = typeof input.value === "string" ? input.value : "";
     const found = id ? await readReview(ctx, id) : null;
     return found ? reviewPage(id, found) : list(ctx, "all", undefined, GONE);
+  }
+  // Brings the derived rating into line with the published reviews and leaves the review as stored.
+  // After a reload the review may already be hidden, so Hide is not offered; this finishes the job.
+  if (verb === "refresh") {
+    const id = idOf(input.action_id);
+    const current = await readReview(ctx, id);
+    if (!current) return list(ctx, "all", undefined, GONE);
+    await refreshRating(ctx, current.productId);
+    const saved = await readReview(ctx, id);
+    return saved
+      ? reviewPage(id, saved, { message: "The product's rating now counts only published reviews.", type: "success" })
+      : list(ctx, "all", undefined, GONE);
   }
   // Own entries only: "constructor" or "toString" must never pass as a verb.
   const change = verb && Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
