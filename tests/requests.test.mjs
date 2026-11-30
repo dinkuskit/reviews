@@ -31,6 +31,18 @@ const get = (ctx, url) => plugin.routes.write.handler({ input: fieldsOf(url), re
 /** The store's server handing the plugin the form the buyer sent. */
 const post = (ctx, fields) => plugin.routes.send.handler({ input: fields, request: { url: "", method: "POST", headers: {} } }, ctx);
 const CLOSED = { ok: false, error: { code: "CLOSED" } };
+/**
+ * EmDash 1.6.0's Workerd sandbox exposes `ctx.email` when the plugin has `email:send`.
+ * With no `email:deliver` provider, `EmailPipeline` throws EmailNotConfiguredError and the
+ * bridge wraps that message. With no send callback, the bridge throws the second message.
+ */
+const UNCONFIGURED_PROVIDER = 'Bridge call email/send failed: {"error":"No email provider is configured. Install and activate an email provider plugin, then select it in Settings > Email."}';
+const UNCONFIGURED_CALLBACK = 'Bridge call email/send failed: {"error":"Email is not configured. No email provider is available."}';
+const namedUnconfigured = () => {
+  const error = new Error("No email provider is configured. Install and activate an email provider plugin, then select it in Settings > Email.");
+  error.name = "EmailNotConfiguredError";
+  return error;
+};
 const fieldsOf = (url, more) => {
   const query = new URL(url).searchParams;
   return { o: query.get("o"), p: query.get("p"), k: query.get("k"), ...more };
@@ -137,6 +149,55 @@ test("a request that cannot be handed over waits and is tried 3 times, then give
   await run(ctx);
   assert.equal(calls, 3);
   assert.match(await page(ctx), /1 request could not be handed to your email sender after 3 tries and will not be sent\./);
+});
+
+test("a present sender with no email provider configured does not use the 3 tries, and the page says why", async () => {
+  for (const refuse of [
+    () => { throw new Error(UNCONFIGURED_PROVIDER); },
+    () => { throw new Error(UNCONFIGURED_CALLBACK); },
+    () => { throw namedUnconfigured(); },
+  ]) {
+    const ctx = store();
+    let calls = 0;
+    ctx.email = { async send() { calls++; refuse(); } };
+    await put(ctx, "a", order(20));
+    for (let tick = 0; tick < 4; tick++) await run(ctx);
+    const kept = await row(ctx, "a");
+    assert.equal(kept.state, "waiting");
+    assert.equal(kept.tries ?? 0, 0);
+    assert.equal(kept.key, undefined);
+    assert.equal(calls, 4);
+    const text = await page(ctx);
+    assert.match(text, /Review requests are waiting for an email sender/);
+    assert.doesNotMatch(text, /could not be handed to your email sender after 3 tries/);
+    assert.doesNotMatch(text, /sam@example\.test|Sam Taylor/);
+    ctx.email = { async send(message) { ctx.sent.push(message); } };
+    await run(ctx);
+    assert.equal(ctx.sent.length, 1);
+    assert.equal(ctx.sent[0].to, "sam@example.test");
+    assert.equal((await row(ctx, "a")).state, "asked");
+    await run(ctx);
+    assert.equal(ctx.sent.length, 1);
+    assert.doesNotMatch(await page(ctx), /waiting for an email sender/);
+  }
+});
+
+test("a provider that refuses delivery still uses 3 tries and is then given up on", async () => {
+  const ctx = store();
+  let calls = 0;
+  ctx.email = { async send() { calls++; throw new Error("550 mailbox unavailable"); } };
+  await put(ctx, "a", order(20));
+  await run(ctx);
+  await run(ctx);
+  assert.deepEqual([(await row(ctx, "a")).state, (await row(ctx, "a")).tries], ["waiting", 2]);
+  await run(ctx);
+  assert.equal((await row(ctx, "a")).state, "failed");
+  assert.equal((await row(ctx, "a")).tries, 3);
+  await run(ctx);
+  assert.equal(calls, 3);
+  const text = await page(ctx);
+  assert.match(text, /1 request could not be handed to your email sender after 3 tries and will not be sent\./);
+  assert.doesNotMatch(text, /waiting for an email sender/);
 });
 
 test("an order whose turn passed more than 30 days ago is not asked", async () => {
@@ -350,6 +411,32 @@ test("the owner sets the reminder's wait from 1 to 10 days and can turn it off",
   assert.equal(ctx.sent.length, 2);
 });
 
+test("a reminder waits without using its 3 tries while no email provider is configured, then sends once", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await run(ctx);
+  const first = links(ctx.sent[0])[0];
+  await age(ctx, "a", 7);
+  let calls = 0;
+  ctx.email = { async send() { calls++; throw new Error(UNCONFIGURED_PROVIDER); } };
+  for (let tick = 0; tick < 4; tick++) await run(ctx);
+  const kept = await row(ctx, "a");
+  assert.equal(kept.state, "asked");
+  assert.equal(kept.remindTries ?? 0, 0);
+  assert.equal("remindKey" in kept, false);
+  assert.equal(calls, 4);
+  assert.equal((await get(ctx, first)).state, "open");
+  assert.match(await page(ctx), /Review requests are waiting for an email sender/);
+  assert.doesNotMatch(await page(ctx), /could not be handed to your email sender after 3 tries/);
+  ctx.email = { async send(message) { ctx.sent.push(message); } };
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  assert.match(ctx.sent[1].subject, /^A reminder:/);
+  assert.equal((await row(ctx, "a")).state, "reminded");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+});
+
 test("a reminder that cannot be handed over is tried 3 times, then given up on, and two runs at once remind once", async () => {
   const ctx = store();
   await put(ctx, "a", order(15));
@@ -455,4 +542,48 @@ test("a stop link that is wrong opens nothing and stops nothing", async () => {
   // Without `stop`, the same fields are a review link with no product: closed, and nothing stops.
   assert.deepEqual(await post(ctx, { o: good.o, k: good.k }), CLOSED);
   assert.equal(ctx.storage.stops.rows.size, 0);
+});
+
+test("request records stored by Reviews 0.1.0 still send once, and a used try still counts", async () => {
+  const ctx = store();
+  // The courier inbox writes this shape: no tries and no key. 0.1.0 kept the same fields.
+  await put(ctx, "fresh", order(20));
+  await put(ctx, "once", order(20, { orderId: "order-2", email: "kim@example.test", name: "Kim Lee", tries: 1 }));
+  const askedAt = new Date(Date.now() - 2 * DAY).toISOString();
+  await put(ctx, "asked", order(20, {
+    orderId: "order-3", email: "ada@example.test", name: "Ada Lovelace", state: "asked", askedAt, key: "ab".repeat(32), tries: 1,
+  }));
+  await put(ctx, "given", order(20, {
+    orderId: "order-4", email: "max@example.test", name: "Max Klein", state: "failed", tries: 3,
+  }));
+  await run(ctx);
+  assert.deepEqual(ctx.sent.map(message => message.to).sort(), ["kim@example.test", "sam@example.test"]);
+  assert.equal((await row(ctx, "fresh")).state, "asked");
+  assert.equal((await row(ctx, "fresh")).tries, 1);
+  assert.equal((await row(ctx, "once")).state, "asked");
+  assert.equal((await row(ctx, "once")).tries, 2);
+  assert.equal((await row(ctx, "asked")).state, "asked");
+  assert.equal((await row(ctx, "asked")).askedAt, askedAt);
+  assert.equal((await row(ctx, "asked")).key, "ab".repeat(32));
+  assert.equal((await row(ctx, "given")).state, "failed");
+  assert.equal((await row(ctx, "given")).tries, 3);
+  assert.equal(ctx.sent.length, 2);
+
+  // One try was left under 0.1.0. A real refusal uses it. A missing provider does not.
+  const later = store();
+  later.email = { async send() { throw new Error("550 mailbox unavailable"); } };
+  await put(later, "left", order(20, { tries: 2 }));
+  await run(later);
+  assert.equal((await row(later, "left")).state, "failed");
+  assert.equal((await row(later, "left")).tries, 3);
+
+  const held = store();
+  held.email = { async send() { throw new Error(UNCONFIGURED_PROVIDER); } };
+  await put(held, "left", order(20, { tries: 2 }));
+  await run(held);
+  await run(held);
+  await run(held);
+  assert.equal((await row(held, "left")).state, "waiting");
+  assert.equal((await row(held, "left")).tries, 2);
+  assert.equal((await row(held, "left")).key, undefined);
 });
