@@ -206,6 +206,25 @@ export function reminderEmail(ctx: PluginContext, id: string, order: ShippedOrde
 export interface RunResult { sent: number; failed: number; reminded: number; reason?: "off" | "no-sender" | "no-address" }
 
 /**
+ * EmDash's Workerd sandbox exposes `ctx.email` whenever `email:send` is granted. With no
+ * `email:deliver` provider, `send` rejects: EmailNotConfiguredError from the pipeline, wrapped by
+ * the bridge as "No email provider is configured…", or "Email is not configured. No email provider
+ * is available." when the host has no send callback. That is not a delivery failure.
+ */
+function unconfiguredSender(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    if ("name" in error && error.name === "EmailNotConfiguredError") return true;
+    if ("code" in error && error.code === "EMAIL_NOT_CONFIGURED") return true;
+  }
+  const message = typeof error === "string" ? error
+    : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" ? error.message
+    : "";
+  return /no email provider (?:is )?configured/i.test(message)
+    || /email is not configured/i.test(message)
+    || /no email provider is available/i.test(message);
+}
+
+/**
  * The stop list was read before this claim. Read it again after the claim and before the email is
  * handed to the sender. A buyer who stopped is left as `quiet` and is not emailed. A read that
  * fails puts the order back to `before`, so the next run can check again without using a try.
@@ -225,8 +244,9 @@ async function clearToSend(ctx: PluginContext, id: string, revision: string, bef
  * One hourly run: sends the request for each shipped order whose wait is over, oldest first.
  * An order is marked as asked before its email is handed over, by a write that only lands while it
  * still waits, so two runs at once never email one buyer twice. If the handover fails the order
- * waits again, and after three failures it is given up on. What is left of the hour's emails goes
- * to reminders.
+ * waits again, and after three failures it is given up on. A refusal that means no email provider
+ * is configured does not use one of those tries: the order keeps waiting, and the owner's page says
+ * a sender is needed. What is left of the hour's emails goes to reminders.
  */
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
   if (!(await requestsOn(ctx))) return { sent: 0, failed: 0, reminded: 0, reason: "off" };
@@ -267,7 +287,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     try {
       await sender.send(requestEmail(ctx, id, order, secret));
       sent++;
-    } catch {
+    } catch (error) {
+      if (unconfiguredSender(error)) {
+        // The sandbox object is present, but nothing can deliver yet. Put the order back as it waited.
+        await ctx.kv.set(NO_SENDER, true);
+        await putBack(ctx, id, order);
+        return { sent, failed, reminded: 0, reason: "no-sender" };
+      }
       failed++;
       // The reason may hold the buyer's address, so it is not logged.
       ctx.log.warn("A review request could not be handed to the store's email sender", { tries });
@@ -277,7 +303,14 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     }
   }
   const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed);
+  if (reminders.noSender) return { sent, failed, reminded: reminders.sent, reason: "no-sender" };
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
+}
+
+/** Writes an order back after a claim that must not stand. The revision is read again, as a failed handover is. */
+async function putBack(ctx: PluginContext, id: string, order: ShippedOrder): Promise<void> {
+  const again = await shipped(ctx).getVersioned(id);
+  if (again) await shipped(ctx).compareAndSet(id, again.revision, order);
 }
 
 /**
@@ -285,9 +318,9 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
  * reminder listing the products the buyer has not reviewed. An order is marked as reminded before
  * its email is handed over, as a request is, so two runs at once never remind one buyer twice.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number; noSender: boolean }> {
   let sent = 0, failed = 0;
-  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed };
+  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender: false };
   const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
   const page = await shipped(ctx).query({ where: { state: "asked" }, orderBy: { askedAt: "asc" }, limit: room });
   for (const { id } of page.items) {
@@ -314,7 +347,12 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     try {
       await sender.send(reminderEmail(ctx, id, order, open, secret));
       sent++;
-    } catch {
+    } catch (error) {
+      if (unconfiguredSender(error)) {
+        await ctx.kv.set(NO_SENDER, true);
+        await putBack(ctx, id, order);
+        return { sent, failed, noSender: true };
+      }
       failed++;
       ctx.log.warn("A review reminder could not be handed to the store's email sender", { tries: remindTries });
       const { remindedAt: _at, remindKey: _key, ...rest } = reminded;
@@ -322,7 +360,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       if (again) await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: remindTries >= TRIES_MAX ? "settled" : "asked" });
     }
   }
-  return { sent, failed };
+  return { sent, failed, noSender: false };
 }
 
 export interface RequestState { on: boolean; days: number; remind: boolean; remindDays: number; noSender: boolean; noAddress: boolean; waiting: number; asked: number; reminded: number; failed: number; stopped: number }
