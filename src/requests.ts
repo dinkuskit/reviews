@@ -44,7 +44,7 @@ interface Collection {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number }):
     Promise<{ items: { id: string; data: unknown }[] }>;
   getVersioned(id: string): Promise<{ value: unknown; revision: string } | null>;
-  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: boolean }>;
+  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: true; revision: string } | { applied: false }>;
 }
 const shipped = (ctx: PluginContext) => (ctx.storage as unknown as { shipped: Collection }).shipped;
 const stops = (ctx: PluginContext) => (ctx.storage as unknown as { stops: Collection }).stops;
@@ -225,6 +225,22 @@ function unconfiguredSender(error: unknown): boolean {
 }
 
 /**
+ * The stop list was read before this claim. Read it again after the claim and before the email is
+ * handed to the sender. A buyer who stopped is left as `quiet` and is not emailed. A read that
+ * fails puts the order back to `before`, so the next run can check again without using a try.
+ */
+async function clearToSend(ctx: PluginContext, id: string, revision: string, before: ShippedOrder, quiet: ShippedOrder): Promise<boolean> {
+  try {
+    if (!(await stopped(ctx, before.email))) return true;
+  } catch (error) {
+    await shipped(ctx).compareAndSet(id, revision, before);
+    throw error;
+  }
+  await shipped(ctx).compareAndSet(id, revision, quiet);
+  return false;
+}
+
+/**
  * One hourly run: sends the request for each shipped order whose wait is over, oldest first.
  * An order is marked as asked before its email is handed over, by a write that only lands while it
  * still waits, so two runs at once never email one buyer twice. If the handover fails the order
@@ -263,7 +279,11 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     }
     const secret = newSecret(), tries = (order.tries ?? 0) + 1;
     const asked: ShippedOrder = { ...order, state: "asked", askedAt: new Date(now).toISOString(), key: await keyOf(secret), tries };
-    if (!(await shipped(ctx).compareAndSet(id, stored.revision, asked)).applied) continue;
+    const claim = await shipped(ctx).compareAndSet(id, stored.revision, asked);
+    if (!claim.applied) continue;
+    // The buyer can stop after the check above, while this request is claimed, and before it is handed over.
+    // The email never went out, so the order is stopped and the claim is dropped.
+    if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "stopped" }))) continue;
     try {
       await sender.send(requestEmail(ctx, id, order, secret));
       sent++;
@@ -319,7 +339,11 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     }
     const secret = newSecret(), remindTries = (order.remindTries ?? 0) + 1;
     const reminded: ShippedOrder = { ...order, state: "reminded", remindedAt: new Date(now).toISOString(), remindKey: await keyOf(secret), remindTries };
-    if (!(await shipped(ctx).compareAndSet(id, stored.revision, reminded)).applied) continue;
+    const claim = await shipped(ctx).compareAndSet(id, stored.revision, reminded);
+    if (!claim.applied) continue;
+    // The remaining reviews were read after the stop check. A stop saved in that time settles the
+    // order, sends nothing, and leaves the request email's review links open.
+    if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "settled" }))) continue;
     try {
       await sender.send(reminderEmail(ctx, id, order, open, secret));
       sent++;
