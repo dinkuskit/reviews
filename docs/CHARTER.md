@@ -18,6 +18,13 @@ rating and a review count.
   purchase, so no account is needed. There is no open "write a review" form in
   the first version; if one is ever added, a review from it stays hidden until
   the reviewer confirms by email.
+- **A Commerce TEST shipment is not a buyer's order.** `order.shipped` with
+  `test: true` is acknowledged, so the courier's bookmark moves on, and
+  nothing is kept: no shipment row, no review request and no link. It cannot
+  change a public rating or the public list. An ordinary shipment has
+  `test: false` or no `test` field. A shipment already stored has no `test`
+  field and is left as it is. A stored row that still carries `test: true` is
+  not asked, and its link cannot publish a review.
 - **A review is published straight away, whatever its stars** (owner, 22 Nov
   2026). The owner can hide spam and abuse afterwards and reply. A store
   setting switches to approve-first, and then every review waits. Stars never
@@ -83,7 +90,8 @@ rating and a review count.
 Review records and each product's rating in the store, the owner's Reviews
 page (publish, hide, mark as spam, bring a product's rating up to date, one public reply, and the approve-first
 setting), two public read-only routes for the rating and the published
-reviews, the private courier inbox that takes in shipped orders, the hourly
+reviews, the private courier inbox that takes in shipped orders and passes
+over a TEST shipment (`test: true`) without keeping it, the hourly
 review request email through the store's own email sender, and the two routes
 the store's `/review` page reads and posts to.
 
