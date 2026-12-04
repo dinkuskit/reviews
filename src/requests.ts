@@ -41,6 +41,12 @@ const SCAN_PAGES = 8;
 const TEST_QUERY_CEILING = 40;
 /** Queries reserved for the reminder walk before `sendDue` fetches additional pages. */
 const REMIND_QUERY_RESERVE = 12;
+/** Worst-case storage queries for one waiting order: read, stop check, claim, post-claim stop check, and rollback. */
+const ORDER_REQUEST_QUERIES = 6;
+/** Worst-case storage queries for one asked order: read, stop check, bulk review read, claim, post-claim stop check, and rollback. */
+const ORDER_REMINDER_QUERIES = 7;
+/** Storage queries needed to mark one retained TEST row skipped (`getVersioned` + `compareAndSet`). */
+const SKIP_TEST_QUERIES = 2;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
 const TRIES_MAX = 3;
 /** An order whose turn passed this long ago (requests were off, or no sender) is no longer asked. */
@@ -262,7 +268,7 @@ function interleave(first: readonly string[], second: readonly string[]): string
  */
 async function skipRetainedTests(ctx: PluginContext, ids: readonly string[], budget: QueryBudget): Promise<void> {
   for (const id of ids) {
-    if (budget.used + 2 > TEST_QUERY_CEILING) return;
+    if (budget.used + SKIP_TEST_QUERIES > TEST_QUERY_CEILING) return;
     budget.used += 1;
     const stored = await shipped(ctx).getVersioned(id);
     if (!stored || !retainedTest(stored.value) || stored.value.state === "skipped") continue;
@@ -463,6 +469,10 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         seen.push(id);
         return false;
       }
+      // Reserve the full worst-case query cost of this order, plus Page 0 of `remindDue` and at
+      // least one deferred TEST skip when TEST rows were seen, so an order is never half-claimed.
+      const reserve = 1 + (seen.length > 0 ? SKIP_TEST_QUERIES : 0);
+      if (budget.used + ORDER_REQUEST_QUERIES + reserve > TEST_QUERY_CEILING) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
       if (stored && retainedTest(stored.value)) {
@@ -531,7 +541,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     await skipRetainedTests(ctx, seen, budget);
     return { sent, failed, reminded: 0, reason: "no-sender" };
   }
-  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget);
+  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget, seen.length > 0);
   await skipRetainedTests(ctx, interleave(seen, reminders.seen), budget);
   if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
@@ -554,7 +564,7 @@ async function putBack(ctx: PluginContext, id: string, order: ShippedOrder, budg
  * A refusal puts it back, including one that quotes the recipient and one from a connection that
  * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[] }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[] }> {
   let sent = 0, failed = 0, held = 0, noSender = false;
   const seen: string[] = [];
   if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender, seen };
@@ -569,6 +579,10 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
         seen.push(id);
         return false;
       }
+      // Reserve the full worst-case query cost of this reminder, plus at least one deferred TEST
+      // skip when TEST rows were seen, so an order is never half-claimed or stranded.
+      const reserve = hasWaitingTests || seen.length > 0 ? SKIP_TEST_QUERIES : 0;
+      if (budget.used + ORDER_REMINDER_QUERIES + reserve > TEST_QUERY_CEILING) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
       if (stored && retainedTest(stored.value)) {
@@ -632,7 +646,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       return sent + failed + held >= room;
     },
     budget,
-    TEST_QUERY_CEILING - 2,
+    TEST_QUERY_CEILING - SKIP_TEST_QUERIES,
   );
   return { sent, failed, noSender, seen };
 }

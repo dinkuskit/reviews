@@ -506,3 +506,77 @@ test("205 waiting and 205 asked TEST rows drain together inside Workers Free's 5
     { to: "buyer-ask@example.test", subject: "A reminder: how was your order from Camp Store?" },
   ]);
 });
+
+test("50 retained TEST waiting rows followed by 11 due ordinary orders never strand an order under the 50-query ceiling", async () => {
+  const ctx = store();
+  const baseAt = Date.now() - 15 * DAY;
+  const TEST_COUNT = 50, BUYER_COUNT = 11;
+  for (let index = 0; index < TEST_COUNT; index++) {
+    await putTest(ctx, index, new Date(baseAt - (TEST_COUNT - index) * 60_000).toISOString());
+  }
+  for (let index = 0; index < BUYER_COUNT; index++) {
+    const at = new Date(baseAt + index * 60_000).toISOString();
+    await ctx.storage.shipped.put(`ordinary-${index}`, {
+      orderId: `order-ordinary-${index}`, shippedAt: at, email: `buyer-${index}@example.test`, name: "Sam Taylor",
+      lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at,
+    });
+  }
+  const watched = budget(ctx, FREE_QUERIES);
+  let skipped = 0, ticks = 0;
+  while ((skipped < TEST_COUNT || ctx.sent.length < BUYER_COUNT) && ticks < 15) {
+    watched.reset();
+    await run(watched.ctx);
+    ticks += 1;
+    assert.ok(watched.storage <= 40, `tick ${ticks} used ${watched.storage} storage queries`);
+    assert.ok(watched.total <= FREE_QUERIES, `tick ${ticks} used ${watched.total} total queries`);
+    // Every order moved to `asked` must match an email actually handed to the sender (none stranded).
+    let asked = 0;
+    for (let index = 0; index < BUYER_COUNT; index++) {
+      if ((await ctx.storage.shipped.get(`ordinary-${index}`)).state === "asked") asked += 1;
+    }
+    assert.equal(asked, ctx.sent.length, `tick ${ticks} stranded an order (${asked} asked vs ${ctx.sent.length} sent)`);
+    const nextSkipped = await keptRows(ctx, TEST_COUNT);
+    if (skipped < TEST_COUNT) assert.ok(nextSkipped > skipped, `tick ${ticks} made no TEST cleanup progress (${nextSkipped} vs ${skipped})`);
+    skipped = nextSkipped;
+  }
+  assert.equal(skipped, TEST_COUNT);
+  assert.deepEqual(ctx.sent.map(message => message.to), Array.from({ length: BUYER_COUNT }, (_, index) => `buyer-${index}@example.test`));
+});
+
+test("50 retained TEST asked rows followed by 11 due ordinary reminders never strand an order under the 50-query ceiling", async () => {
+  const ctx = store();
+  const baseAt = Date.now() - 8 * DAY;
+  const key = "ab".repeat(32);
+  const TEST_COUNT = 50, BUYER_COUNT = 11;
+  for (let index = 0; index < TEST_COUNT; index++) {
+    const at = new Date(baseAt - (TEST_COUNT - index) * 60_000).toISOString();
+    await putTest(ctx, index, at, { state: "asked", askedAt: at, key });
+  }
+  for (let index = 0; index < BUYER_COUNT; index++) {
+    const at = new Date(baseAt + index * 60_000).toISOString();
+    await ctx.storage.shipped.put(`ordinary-${index}`, {
+      orderId: `order-ordinary-${index}`, shippedAt: at, email: `buyer-${index}@example.test`, name: "Sam Taylor",
+      lines: [{ productId: "mug", productName: "Camp Mug" }], state: "asked", receivedAt: at, askedAt: at, key,
+    });
+  }
+  const watched = budget(ctx, FREE_QUERIES);
+  let skipped = 0, ticks = 0;
+  while ((skipped < TEST_COUNT || ctx.sent.length < BUYER_COUNT) && ticks < 15) {
+    watched.reset();
+    await run(watched.ctx);
+    ticks += 1;
+    assert.ok(watched.storage <= 40, `tick ${ticks} used ${watched.storage} storage queries`);
+    assert.ok(watched.total <= FREE_QUERIES, `tick ${ticks} used ${watched.total} total queries`);
+    // Every order moved to `reminded` must match a reminder actually handed to the sender (none stranded).
+    let reminded = 0;
+    for (let index = 0; index < BUYER_COUNT; index++) {
+      if ((await ctx.storage.shipped.get(`ordinary-${index}`)).state === "reminded") reminded += 1;
+    }
+    assert.equal(reminded, ctx.sent.length, `tick ${ticks} stranded a reminder (${reminded} reminded vs ${ctx.sent.length} sent)`);
+    const nextSkipped = await keptRows(ctx, TEST_COUNT, row => row.key === key);
+    if (skipped < TEST_COUNT) assert.ok(nextSkipped > skipped, `tick ${ticks} made no TEST cleanup progress (${nextSkipped} vs ${skipped})`);
+    skipped = nextSkipped;
+  }
+  assert.equal(skipped, TEST_COUNT);
+  assert.deepEqual(ctx.sent.map(message => message.to), Array.from({ length: BUYER_COUNT }, (_, index) => `buyer-${index}@example.test`));
+});
