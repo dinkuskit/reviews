@@ -213,6 +213,41 @@ test("the release output directory stays inside the repository", async () => {
   }
 });
 
+test("confined nested release output directories allow missing parents but reject symlink ancestors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "reviews-nested-out-"));
+  const outside = await mkdtemp(join(tmpdir(), "reviews-nested-outside-"));
+  try {
+    const base = await realpath(root);
+    assert.equal(
+      await resolveReleaseOutput(root, "release-output/v0.1.0"),
+      join(base, "release-output/v0.1.0"),
+    );
+    await mkdir(join(root, "existing-parent"), { recursive: true });
+    assert.equal(
+      await resolveReleaseOutput(root, "existing-parent/nested/v0.1.0"),
+      join(base, "existing-parent/nested/v0.1.0"),
+    );
+    await symlink(outside, join(root, "escape-parent"));
+    await assert.rejects(
+      () => resolveReleaseOutput(root, "escape-parent/v0.1.0"),
+      /inside the repository/,
+    );
+    await mkdir(join(outside, "existing-child"), { recursive: true });
+    await assert.rejects(
+      () => resolveReleaseOutput(root, "escape-parent/existing-child/v0.1.0"),
+      /inside the repository/,
+    );
+    await symlink(join(outside, "missing-target"), join(root, "dangling-parent"));
+    await assert.rejects(
+      () => resolveReleaseOutput(root, "dangling-parent/v0.1.0"),
+      /inside the repository/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
 test("bundle verification needs both the publisher DID and the bundle file", () => {
   const slug = "dinkus-reviews";
   const version = "1.2.3";

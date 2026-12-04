@@ -80,17 +80,20 @@ export async function resolveReleaseOutput(rootDir, outDir) {
   }
   const base = await realpath(rootDir);
   const resolved = resolve(base, outDir);
-  if (pathInside(base, resolved) === null) throw new Error("Release output directory must stay inside the repository");
-  const existing = await lstat(resolved).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
-  if (existing?.isSymbolicLink()) throw new Error("Release output directory must stay inside the repository");
-  if (existing) {
-    const real = await realpath(resolved);
-    if (pathInside(base, real) === null) throw new Error("Release output directory must stay inside the repository");
-  } else {
-    const parent = await realpath(dirname(resolved));
-    if (parent !== base && pathInside(base, parent) === null) {
-      throw new Error("Release output directory must stay inside the repository");
-    }
+  const rel = pathInside(base, resolved);
+  if (rel === null) throw new Error("Release output directory must stay inside the repository");
+  let cursor = base;
+  let nearestExisting = base;
+  for (const part of rel.split(sep)) {
+    cursor = join(cursor, part);
+    const entry = await lstat(cursor).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error)));
+    if (!entry) break;
+    if (entry.isSymbolicLink()) throw new Error("Release output directory must stay inside the repository");
+    nearestExisting = cursor;
+  }
+  const real = await realpath(nearestExisting);
+  if (nearestExisting === base ? real !== base : pathInside(base, real) === null) {
+    throw new Error("Release output directory must stay inside the repository");
   }
   return resolved;
 }
