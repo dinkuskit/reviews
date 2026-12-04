@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
 import { staff, store } from "./store.mjs";
@@ -751,6 +752,448 @@ test("a stop link that is wrong opens nothing and stops nothing", async () => {
   assert.equal(ctx.storage.stops.rows.size, 0);
 });
 
+/** The error a sandboxed plugin sees when EmDash's email:deliver hook answers the bridge. */
+const bridge = words => new Error(`Bridge call email/send failed: ${JSON.stringify({ error: words })}`);
+const hookTimeout = () => bridge("Hook timeout after 5000ms");
+/** A new process over the same stored rows: the plugin keeps nothing in memory. */
+const revive = async ctx => {
+  const next = store();
+  for (const name of ["shipped", "reviews", "ratings", "stops"]) {
+    for (const [id, stored] of ctx.storage[name].rows) await next.storage[name].put(id, stored.data);
+  }
+  return next;
+};
+
+test("a request the sender accepts after the delivery deadline keeps both links open", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(20));
+  const accepted = [];
+  ctx.email = { async send(message) { accepted.push(message); throw hookTimeout(); } };
+  await run(ctx);
+  assert.equal(accepted.length, 1);
+  const [message] = accepted;
+  const [mug, tent] = links(message);
+  const stopUrl = stopOf(message);
+  const kept = await row(ctx, "a");
+  assert.equal(kept.state, "asked");
+  assert.match(kept.key, /^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify(kept).includes(new URL(mug).searchParams.get("k")), false);
+  // The accepted message still works after the process starts again.
+  const next = await revive(ctx);
+  assert.equal((await get(next, mug)).state, "open");
+  assert.equal((await get(next, tent)).state, "open");
+  assert.equal((await ask(next, stopUrl)).state, "stop");
+  await run(next);
+  assert.equal(next.sent.length, 0);
+  assert.equal((await row(next, "a")).key, kept.key);
+  assert.equal((await get(next, mug)).state, "open");
+  assert.equal((await get(next, tent)).state, "open");
+  assert.deepEqual(await post(next, fieldsOf(mug, { stars: "5", body: "Solid." })), { ok: true, result: "sent" });
+  assert.equal((await get(next, mug)).state, "done");
+  assert.equal((await get(next, tent)).state, "open");
+  assert.deepEqual(await press(next, stopUrl), { ok: true, result: "stopped", store: "Camp Store" });
+  assert.deepEqual([...next.storage.stops.rows.keys()], [await sha256("sam@example.test")]);
+  await put(next, "b", order(20, { orderId: "order-2" }));
+  await run(next);
+  assert.equal(next.sent.length, 0);
+  assert.equal((await row(next, "b")).state, "stopped");
+  assert.equal((await get(next, tent)).state, "open");
+});
+
+test("a reminder the sender accepts after the delivery deadline keeps the remaining product's links open", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await run(ctx);
+  const request = ctx.sent[0];
+  const [mug, tent] = links(request);
+  assert.equal((await post(ctx, fieldsOf(mug, { stars: "5" }))).result, "sent");
+  await age(ctx, "a", 7);
+  const accepted = [];
+  const prompt = ctx.email;
+  ctx.email = { async send(message) { accepted.push(message); throw hookTimeout(); } };
+  await run(ctx);
+  assert.equal(accepted.length, 1);
+  const reminder = accepted[0];
+  assert.equal(links(reminder).length, 1);
+  assert.match(links(reminder)[0], /[?&]p=tent&/);
+  const kept = await row(ctx, "a");
+  assert.equal(kept.state, "reminded");
+  assert.match(kept.remindKey, /^[0-9a-f]{64}$/);
+  assert.notEqual(kept.remindKey, kept.key);
+  assert.equal((await get(ctx, links(reminder)[0])).state, "open");
+  assert.equal((await get(ctx, tent)).state, "open");
+  assert.equal((await get(ctx, mug)).state, "done");
+  ctx.email = prompt;
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal((await row(ctx, "a")).remindKey, kept.remindKey);
+  assert.equal((await get(ctx, links(reminder)[0])).state, "open");
+  assert.equal((await get(ctx, tent)).state, "open");
+  assert.equal((await ask(ctx, stopOf(reminder))).state, "stop");
+  assert.equal((await press(ctx, stopOf(reminder))).result, "stopped");
+  assert.deepEqual([...ctx.storage.stops.rows.keys()], [await sha256("sam@example.test")]);
+  assert.equal((await ask(ctx, stopOf(request))).state, "stopped");
+  assert.equal((await get(ctx, tent)).state, "open");
+});
+
+test("an abort or an unexplained handover keeps the links and does not send a second email", async () => {
+  const faults = [
+    Object.assign(new Error("The operation was aborted."), { name: "AbortError" }),
+    bridge("The operation was aborted."),
+    new Error("Hook timeout after 5000ms"),
+    new Error("SMTP operation timed out after 25000ms"),
+    new Error("SMTP operation timed out after 25000ms for sam@example.test"),
+    bridge("Hook timeout after 5000ms for timeout@example.test"),
+    Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "read" }),
+    bridge("Internal error"),
+    new Error("Bridge call email/send failed: <html>"),
+    "unexplained",
+  ];
+  for (const fault of faults) {
+    const ctx = store();
+    await put(ctx, "a", order(20));
+    const accepted = [];
+    const prompt = ctx.email;
+    ctx.email = { async send(message) { accepted.push(message); throw fault; } };
+    await run(ctx);
+    assert.equal((await row(ctx, "a")).state, "asked", String(fault));
+    assert.match((await row(ctx, "a")).key, /^[0-9a-f]{64}$/);
+    assert.equal((await get(ctx, links(accepted[0])[0])).state, "open");
+    assert.equal((await ask(ctx, stopOf(accepted[0]))).state, "stop");
+    ctx.email = prompt;
+    await run(ctx);
+    assert.equal(ctx.sent.length, 0);
+    assert.equal((await get(ctx, links(accepted[0])[0])).state, "open");
+  }
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await run(ctx);
+  const tent = links(ctx.sent[0])[1];
+  await age(ctx, "a", 7);
+  const accepted = [];
+  const prompt = ctx.email;
+  ctx.email = { async send(message) { accepted.push(message); throw Object.assign(new Error("The operation was aborted."), { name: "AbortError" }); } };
+  await run(ctx);
+  assert.equal((await row(ctx, "a")).state, "reminded");
+  assert.equal((await get(ctx, links(accepted[0])[0])).state, "open");
+  assert.equal((await get(ctx, tent)).state, "open");
+  ctx.email = prompt;
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal((await press(ctx, stopOf(accepted[0]))).result, "stopped");
+});
+
+test("a sender that refuses a handover is tried again, and the email that lands keeps its links", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(20));
+  await put(ctx, "b", order(20, { orderId: "order-2", email: "kim@example.test", name: "Kim Lee" }));
+  let faults = 0;
+  const prompt = ctx.email;
+  ctx.email = { async send(message) {
+    faults++;
+    if (faults === 1) throw bridge("mailbox refused the message");
+    if (faults === 2) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    return prompt.send(message);
+  } };
+  await run(ctx);
+  assert.deepEqual([(await row(ctx, "a")).state, (await row(ctx, "a")).key], ["waiting", undefined]);
+  assert.deepEqual([(await row(ctx, "b")).state, (await row(ctx, "b")).key], ["waiting", undefined]);
+  await run(ctx);
+  assert.deepEqual(ctx.sent.map(message => message.to).sort(), ["kim@example.test", "sam@example.test"]);
+  const sam = ctx.sent.find(message => message.to === "sam@example.test");
+  const kim = ctx.sent.find(message => message.to === "kim@example.test");
+  assert.equal((await get(ctx, links(sam)[0])).state, "open");
+  assert.equal((await ask(ctx, stopOf(sam))).state, "stop");
+  assert.equal((await press(ctx, stopOf(kim))).result, "stopped");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  assert.equal((await post(ctx, fieldsOf(links(sam)[1], { stars: "5" }))).result, "sent");
+});
+
+test("rows stored by version 0.1.0 still open, and a waiting order is still asked once", async () => {
+  const ctx = store();
+  const secret = "cd".repeat(32);
+  const remindSecret = "ef".repeat(32);
+  const key = await sha256(secret);
+  const remindKey = await sha256(remindSecret);
+  const lines = [{ productId: "mug", productName: "Camp Mug" }, { productId: "tent", productName: "Trail Tent" }];
+  const at = days => new Date(Date.now() - days * DAY).toISOString();
+  const base = { email: "sam@example.test", name: "Sam Taylor", lines, receivedAt: at(20) };
+  // The fields version 0.1.0 wrote, and nothing newer.
+  await put(ctx, "waiting", { ...base, orderId: "order-w", shippedAt: at(20), state: "waiting" });
+  await put(ctx, "asked", { ...base, orderId: "order-a", shippedAt: at(16), state: "asked", askedAt: at(2), key, tries: 1 });
+  await put(ctx, "reminded", { ...base, orderId: "order-r", email: "kim@example.test", shippedAt: at(30), state: "reminded", askedAt: at(16), key, tries: 1, remindedAt: at(9), remindKey, remindTries: 1 });
+  await put(ctx, "failed", { ...base, orderId: "order-f", email: "ada@example.test", shippedAt: at(20), state: "failed", tries: 3 });
+  await put(ctx, "missed", { ...base, orderId: "order-m", email: "max@example.test", shippedAt: at(50), state: "missed" });
+  const askedUrl = `https://store.example.test/review?o=asked&p=mug&k=${secret}`;
+  const remindUrl = `https://store.example.test/review?o=reminded&p=tent&k=${remindSecret}`;
+  const firstUrl = `https://store.example.test/review?o=reminded&p=mug&k=${secret}`;
+  assert.equal(JSON.stringify(await row(ctx, "asked")).includes(secret), false);
+  assert.equal(JSON.stringify(await row(ctx, "reminded")).includes(remindSecret), false);
+  assert.equal((await get(ctx, askedUrl)).state, "open");
+  assert.equal((await get(ctx, remindUrl)).state, "open");
+  assert.equal((await get(ctx, firstUrl)).state, "open");
+  assert.equal((await ask(ctx, `https://store.example.test/review?o=asked&k=${secret}&stop=1`)).state, "stop");
+  await run(ctx);
+  assert.deepEqual(ctx.sent.map(message => message.to), ["sam@example.test"]);
+  assert.equal((await row(ctx, "asked")).key, key);
+  assert.equal((await row(ctx, "asked")).state, "asked");
+  assert.equal((await row(ctx, "reminded")).remindKey, remindKey);
+  assert.equal((await row(ctx, "reminded")).state, "reminded");
+  assert.equal((await row(ctx, "failed")).state, "failed");
+  assert.equal((await row(ctx, "missed")).state, "missed");
+  assert.equal((await post(ctx, fieldsOf(askedUrl, { stars: "4" }))).result, "sent");
+  assert.equal((await get(ctx, askedUrl)).state, "done");
+  assert.equal((await press(ctx, `https://store.example.test/review?o=reminded&k=${remindSecret}&stop=1`)).result, "stopped");
+  await run(ctx);
+  assert.equal(ctx.sent.length, 1);
+  assert.equal((await get(ctx, firstUrl)).state, "open");
+});
+
+/** Counts review and stop writes. A rejected link must not touch either collection. */
+const watchStored = ctx => {
+  const writes = { reviews: 0, stops: 0 };
+  for (const name of ["reviews", "stops"]) {
+    const collection = ctx.storage[name];
+    const compareAndSet = collection.compareAndSet.bind(collection);
+    const putRow = collection.put.bind(collection);
+    collection.compareAndSet = async (...args) => { writes[name] += 1; return compareAndSet(...args); };
+    collection.put = async (...args) => { writes[name] += 1; return putRow(...args); };
+  }
+  return writes;
+};
+const storedSnapshot = (ctx, writes) => ({
+  reviews: writes.reviews, stops: writes.stops, reviewRows: ctx.storage.reviews.rows.size, stopRows: ctx.storage.stops.rows.size,
+});
+
+test("a refusal that quotes the recipient is tried again", async () => {
+  for (const words of ["mailbox refused timeout@example.test", "rejected: aborted@example.test"]) {
+    const ctx = store();
+    await put(ctx, "a", order(20));
+    let calls = 0;
+    const prompt = ctx.email;
+    ctx.email = { async send(message) {
+      calls += 1;
+      if (calls === 1) throw bridge(words);
+      return prompt.send(message);
+    } };
+    await run(ctx);
+    assert.equal((await row(ctx, "a")).state, "waiting", words);
+    assert.equal((await row(ctx, "a")).key, undefined, words);
+    assert.equal(ctx.sent.length, 0, words);
+    await run(ctx);
+    assert.equal(calls, 2, words);
+    assert.equal(ctx.sent.length, 1, words);
+    assert.equal((await row(ctx, "a")).state, "asked", words);
+    const requestKey = (await row(ctx, "a")).key;
+    assert.match(requestKey, /^[0-9a-f]{64}$/);
+    const request = ctx.sent[0];
+    assert.equal(JSON.stringify(await row(ctx, "a")).includes(new URL(links(request)[0]).searchParams.get("k")), false);
+    assert.equal((await get(ctx, links(request)[0])).state, "open");
+    await age(ctx, "a", 7);
+    calls = 0;
+    ctx.email = { async send(message) {
+      calls += 1;
+      if (calls === 1) throw bridge(words);
+      return prompt.send(message);
+    } };
+    await run(ctx);
+    assert.equal((await row(ctx, "a")).state, "asked", words);
+    assert.equal((await row(ctx, "a")).key, requestKey, words);
+    assert.equal((await row(ctx, "a")).remindKey, undefined, words);
+    assert.equal(ctx.sent.length, 1, words);
+    await run(ctx);
+    assert.equal(calls, 2, words);
+    assert.equal(ctx.sent.filter(message => message.subject.startsWith("A reminder")).length, 1, words);
+    assert.equal((await row(ctx, "a")).state, "reminded", words);
+    assert.equal((await row(ctx, "a")).key, requestKey, words);
+    assert.match((await row(ctx, "a")).remindKey, /^[0-9a-f]{64}$/);
+    assert.notEqual((await row(ctx, "a")).remindKey, requestKey);
+    const reminder = ctx.sent.find(message => message.subject.startsWith("A reminder"));
+    assert.equal((await get(ctx, links(reminder)[0])).state, "open");
+    assert.equal((await get(ctx, links(request)[0])).state, "open");
+    await run(ctx);
+    assert.equal(ctx.sent.filter(message => message.subject.startsWith("A reminder")).length, 1, words);
+  }
+});
+
+test("a timeout before the connection opens is tried again", async () => {
+  const connectTimeout = () => Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "connect" });
+  const faults = [
+    ["UND_ERR_CONNECT_TIMEOUT", () => Object.assign(new Error("Connect Timeout Error"), { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" })],
+    ["connect ETIMEDOUT", connectTimeout],
+    ["connect ETIMEDOUT with a host", () => Object.assign(new Error("connect ETIMEDOUT 192.0.2.1:587"), { code: "ETIMEDOUT" })],
+    ["hook deadline around connect ETIMEDOUT", () => Object.assign(new Error("Hook timeout after 5000ms"), { cause: connectTimeout() })],
+    ["bridge UND_ERR_CONNECT_TIMEOUT beside the word timeout", () => bridge("Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)")],
+    ["bridge connect ETIMEDOUT for timeout@example.test", () => bridge("connect ETIMEDOUT for timeout@example.test")],
+  ];
+  for (const [label, make] of faults) {
+    const ctx = store();
+    await put(ctx, "a", order(20));
+    let calls = 0;
+    const prompt = ctx.email;
+    ctx.email = { async send(message) {
+      calls += 1;
+      if (calls === 1) throw make();
+      return prompt.send(message);
+    } };
+    await run(ctx);
+    assert.equal((await row(ctx, "a")).state, "waiting", label);
+    assert.equal((await row(ctx, "a")).key, undefined, label);
+    await run(ctx);
+    assert.equal(calls, 2, label);
+    assert.equal(ctx.sent.length, 1, label);
+    assert.equal((await row(ctx, "a")).state, "asked", label);
+    assert.equal((await get(ctx, links(ctx.sent[0])[0])).state, "open", label);
+    const requestKey = (await row(ctx, "a")).key;
+    await age(ctx, "a", 7);
+    calls = 0;
+    ctx.email = { async send(message) {
+      calls += 1;
+      if (calls === 1) throw make();
+      return prompt.send(message);
+    } };
+    await run(ctx);
+    assert.equal((await row(ctx, "a")).state, "asked", label);
+    assert.equal((await row(ctx, "a")).key, requestKey, label);
+    assert.equal((await row(ctx, "a")).remindKey, undefined, label);
+    await run(ctx);
+    assert.equal(calls, 2, label);
+    assert.equal(ctx.sent.filter(message => message.subject.startsWith("A reminder")).length, 1, label);
+    assert.match((await row(ctx, "a")).remindKey, /^[0-9a-f]{64}$/, label);
+    assert.notEqual((await row(ctx, "a")).remindKey, requestKey, label);
+    const reminder = ctx.sent.find(message => message.subject.startsWith("A reminder"));
+    assert.equal((await get(ctx, links(reminder)[0])).state, "open", label);
+  }
+});
+
+test("a request secret kept after an unclear handover is refused for another order and when it has expired", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(20));
+  await put(ctx, "b", order(20, { orderId: "order-2", email: "kim@example.test", name: "Kim Lee" }));
+  const accepted = [];
+  ctx.email = { async send(message) { accepted.push(message); throw hookTimeout(); } };
+  await run(ctx);
+  assert.equal(accepted.length, 2);
+  const sam = accepted.find(message => message.to === "sam@example.test");
+  const kim = accepted.find(message => message.to === "kim@example.test");
+  const secretA = new URL(links(sam)[0]).searchParams.get("k");
+  assert.notEqual(secretA, new URL(links(kim)[0]).searchParams.get("k"));
+  assert.equal((await row(ctx, "a")).state, "asked");
+  assert.equal((await row(ctx, "b")).state, "asked");
+  assert.equal(JSON.stringify(await row(ctx, "a")).includes(secretA), false);
+  assert.equal((await get(ctx, links(sam)[0])).state, "open");
+  assert.equal((await get(ctx, links(kim)[0])).state, "open");
+  const writes = watchStored(ctx);
+  const same = () => storedSnapshot(ctx, writes);
+  const before = same();
+  const crossStop = { o: "b", k: secretA, stop: "1" };
+  assert.deepEqual(await post(ctx, { o: "b", p: "mug", k: secretA, stars: "5", body: "Not this order." }), CLOSED);
+  assert.deepEqual(await get(ctx, `https://store.example.test/review?o=b&p=mug&k=${secretA}`), CLOSED);
+  assert.deepEqual(await post(ctx, crossStop), CLOSED);
+  assert.deepEqual(await plugin.routes.write.handler({ input: crossStop, request: { url: "", method: "POST", headers: {} } }, ctx), CLOSED);
+  assert.deepEqual(same(), before);
+  await put(ctx, "a", { ...(await row(ctx, "a")), askedAt: new Date(Date.now() - 61 * DAY).toISOString() });
+  const expired = same();
+  assert.deepEqual(await post(ctx, fieldsOf(links(sam)[0], { stars: "5", body: "Too late." })), CLOSED);
+  assert.deepEqual(await get(ctx, links(sam)[0]), CLOSED);
+  assert.deepEqual(same(), expired);
+  assert.equal((await post(ctx, fieldsOf(links(kim)[0], { stars: "5" }))).result, "sent");
+  assert.equal(writes.reviews, 1);
+  assert.equal(ctx.storage.reviews.rows.size, 1);
+  assert.equal(writes.stops, 0);
+  assert.equal((await press(ctx, stopOf(sam))).result, "stopped");
+  assert.equal(writes.stops, 1);
+  assert.equal(ctx.storage.stops.rows.size, 1);
+});
+
+test("a reminder secret kept after an unclear handover is refused for another order and when it has expired", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(15));
+  await put(ctx, "b", order(15, { orderId: "order-2", email: "kim@example.test", name: "Kim Lee" }));
+  await run(ctx);
+  assert.equal(ctx.sent.length, 2);
+  const requestA = ctx.sent.find(message => message.to === "sam@example.test");
+  await age(ctx, "a", 7);
+  await age(ctx, "b", 7);
+  const accepted = [];
+  ctx.email = { async send(message) { accepted.push(message); throw hookTimeout(); } };
+  await run(ctx);
+  assert.equal(accepted.length, 2);
+  const reminderA = accepted.find(message => message.to === "sam@example.test");
+  const reminderB = accepted.find(message => message.to === "kim@example.test");
+  assert.equal((await row(ctx, "a")).state, "reminded");
+  assert.equal((await row(ctx, "b")).state, "reminded");
+  assert.notEqual((await row(ctx, "a")).remindKey, (await row(ctx, "a")).key);
+  const secretA = new URL(links(reminderA)[0]).searchParams.get("k");
+  assert.equal(JSON.stringify(await row(ctx, "a")).includes(secretA), false);
+  assert.equal((await get(ctx, links(reminderA)[0])).state, "open");
+  assert.equal((await get(ctx, links(reminderB)[0])).state, "open");
+  const writes = watchStored(ctx);
+  const same = () => storedSnapshot(ctx, writes);
+  const before = same();
+  const crossUrl = new URL(links(reminderA)[0]);
+  crossUrl.searchParams.set("o", "b");
+  const crossStop = { ...stopFields(stopOf(reminderA)), o: "b" };
+  assert.deepEqual(await post(ctx, fieldsOf(crossUrl.href, { stars: "5", body: "Not this order." })), CLOSED);
+  assert.deepEqual(await get(ctx, crossUrl.href), CLOSED);
+  assert.deepEqual(await post(ctx, crossStop), CLOSED);
+  assert.deepEqual(await plugin.routes.write.handler({ input: crossStop, request: { url: "", method: "POST", headers: {} } }, ctx), CLOSED);
+  assert.deepEqual(same(), before);
+  await put(ctx, "a", { ...(await row(ctx, "a")), remindedAt: new Date(Date.now() - 61 * DAY).toISOString() });
+  const expired = same();
+  assert.equal((await get(ctx, links(requestA)[0])).state, "open");
+  assert.deepEqual(await post(ctx, fieldsOf(links(reminderA)[0], { stars: "5", body: "Too late." })), CLOSED);
+  assert.deepEqual(await get(ctx, links(reminderA)[0]), CLOSED);
+  assert.deepEqual(same(), expired);
+  assert.equal((await post(ctx, fieldsOf(links(reminderB)[0], { stars: "5" }))).result, "sent");
+  assert.equal(writes.reviews, 1);
+  assert.equal(ctx.storage.reviews.rows.size, 1);
+  assert.equal(writes.stops, 0);
+});
+
+test("the built plugin keeps version 0.1.0 rows working and retries a refusal that quotes the recipient", async () => {
+  const manifest = JSON.parse(readFileSync(new URL("../dist/manifest.json", import.meta.url), "utf8"));
+  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.id, "dinkus-reviews");
+  const ctx = store();
+  const secret = "ab".repeat(32);
+  const key = await sha256(secret);
+  const at = days => new Date(Date.now() - days * DAY).toISOString();
+  const lines = [{ productId: "mug", productName: "Camp Mug" }];
+  await put(ctx, "asked", {
+    orderId: "order-a", email: "sam@example.test", name: "Sam Taylor", lines, receivedAt: at(20), shippedAt: at(16),
+    state: "asked", askedAt: at(2), key, tries: 1,
+  });
+  await put(ctx, "waiting", {
+    orderId: "order-w", email: "kim@example.test", name: "Kim Lee", lines, receivedAt: at(20), shippedAt: at(20), state: "waiting",
+  });
+  const keptUrl = `https://store.example.test/review?o=asked&p=mug&k=${secret}`;
+  assert.equal((await get(ctx, keptUrl)).state, "open");
+  const prompt = ctx.email;
+  let calls = 0;
+  ctx.email = { async send(message) {
+    calls += 1;
+    if (message.to === "kim@example.test" && calls === 1) throw bridge("mailbox refused timeout@example.test");
+    return prompt.send(message);
+  } };
+  await run(ctx);
+  assert.equal((await row(ctx, "asked")).key, key);
+  assert.equal((await row(ctx, "asked")).state, "asked");
+  assert.equal((await get(ctx, keptUrl)).state, "open");
+  assert.equal((await row(ctx, "waiting")).state, "waiting");
+  assert.equal((await row(ctx, "waiting")).key, undefined);
+  assert.equal(ctx.sent.length, 0);
+  await run(ctx);
+  assert.equal(calls, 2);
+  assert.deepEqual(ctx.sent.map(message => message.to), ["kim@example.test"]);
+  assert.equal((await row(ctx, "waiting")).state, "asked");
+  assert.equal((await row(ctx, "asked")).key, key);
+  assert.equal((await get(ctx, keptUrl)).state, "open");
+  assert.equal((await get(ctx, links(ctx.sent[0])[0])).state, "open");
+  assert.equal((await post(ctx, fieldsOf(keptUrl, { stars: "4" }))).result, "sent");
+});
+
 test("request records stored by Reviews 0.1.0 still send once, and a used try still counts", async () => {
   const ctx = store();
   // The courier inbox writes this shape: no tries and no key. 0.1.0 kept the same fields.
@@ -793,4 +1236,40 @@ test("request records stored by Reviews 0.1.0 still send once, and a used try st
   assert.equal((await row(held, "left")).state, "waiting");
   assert.equal((await row(held, "left")).tries, 2);
   assert.equal((await row(held, "left")).key, undefined);
+});
+
+test("an unconfigured email sender is never treated as an unclear handover for requests or reminders", async () => {
+  const emptyNamed = () => Object.assign(new Error(""), { name: "EmailNotConfiguredError" });
+  const unconfiguredFaults = [
+    () => "No email provider is configured.",
+    emptyNamed,
+    () => Object.assign(new Error("Email is not configured."), { code: "EMAIL_NOT_CONFIGURED" }),
+  ];
+  for (const make of unconfiguredFaults) {
+    const ctx = store();
+    await put(ctx, "a", order(20));
+    const attempted = [];
+    ctx.email = { async send(message) { attempted.push(message); throw make(); } };
+    await run(ctx);
+    const kept = await row(ctx, "a");
+    assert.equal(kept.state, "waiting");
+    assert.equal(kept.tries ?? 0, 0);
+    assert.equal(kept.key, undefined);
+    assert.deepEqual(await get(ctx, links(attempted[0])[0]), CLOSED);
+    assert.match(await page(ctx), /Review requests are waiting for an email sender/);
+
+    ctx.email = { async send(message) { ctx.sent.push(message); } };
+    await run(ctx);
+    assert.equal(ctx.sent.length, 1);
+    await age(ctx, "a", 7);
+    const reminderAttempted = [];
+    ctx.email = { async send(message) { reminderAttempted.push(message); throw make(); } };
+    await run(ctx);
+    const reminded = await row(ctx, "a");
+    assert.equal(reminded.state, "asked");
+    assert.equal(reminded.remindTries ?? 0, 0);
+    assert.equal(reminded.remindKey, undefined);
+    assert.deepEqual(await get(ctx, links(reminderAttempted[0])[0]), CLOSED);
+    assert.match(await page(ctx), /Review requests are waiting for an email sender/);
+  }
 });
