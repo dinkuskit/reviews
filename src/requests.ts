@@ -44,7 +44,7 @@ interface Collection {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number }):
     Promise<{ items: { id: string; data: unknown }[] }>;
   getVersioned(id: string): Promise<{ value: unknown; revision: string } | null>;
-  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: boolean }>;
+  compareAndSet(id: string, expectedRevision: string | null, data: unknown): Promise<{ applied: true; revision: string } | { applied: false }>;
 }
 const shipped = (ctx: PluginContext) => (ctx.storage as unknown as { shipped: Collection }).shipped;
 const stops = (ctx: PluginContext) => (ctx.storage as unknown as { stops: Collection }).stops;
@@ -215,12 +215,144 @@ export function reminderEmail(ctx: PluginContext, id: string, order: ShippedOrde
 
 export interface RunResult { sent: number; failed: number; reminded: number; reason?: "off" | "no-sender" | "no-address" }
 
+const UNCLEAR_NAMES = new Set(["AbortError", "HookTimeoutError", "TimeoutError"]);
+// Body and header timeouts can fire after the sender has accepted the message.
+// A timeout before the connection opens cannot, so that code is not listed here.
+const UNCLEAR_CODES = new Set(["ABORT_ERR", "ECONNABORTED", "ETIMEDOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"]);
+
+/** The sender's own words, or null when the bridge did not carry a readable refusal. */
+function senderWords(message: string): string | null {
+  const wrapped = /^Bridge call email\/send failed: ([\s\S]*)$/.exec(message);
+  if (!wrapped) return message;
+  const body = wrapped[1];
+  if (body === undefined) return null;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const error = (payload as { error?: unknown }).error;
+  return typeof error === "string" ? error : null;
+}
+
+/** `@` is a word boundary, so an address such as timeout@example.test is not the word timeout. */
+function withoutAddresses(text: string): string {
+  return text.replace(/[^\s@<>()"']+@[^\s<>()"']+/g, " ");
+}
+
+interface Thrown {
+  name?: unknown;
+  message?: unknown;
+  code?: unknown;
+  cause?: unknown;
+  syscall?: unknown;
+}
+
+function fields(error: object): { name: string; message: string; code: string; syscall: string; cause: unknown } {
+  const named = error as Thrown;
+  return {
+    name: typeof named.name === "string" ? named.name : "",
+    message: typeof named.message === "string" ? named.message : "",
+    code: typeof named.code === "string" ? named.code : "",
+    syscall: typeof named.syscall === "string" ? named.syscall : "",
+    cause: named.cause,
+  };
+}
+
+/** The attempt never opened a connection, so the sender cannot have accepted the message. */
+function preconnect(error: object): boolean {
+  const { name, message, code, syscall } = fields(error);
+  if (code === "UND_ERR_CONNECT_TIMEOUT" || name === "ConnectTimeoutError") return true;
+  if (code === "ETIMEDOUT" && syscall === "connect") return true;
+  const clean = withoutAddresses(message);
+  return clean.includes("UND_ERR_CONNECT_TIMEOUT") || clean.includes("ConnectTimeoutError") || /(?:^|\b)connect ETIMEDOUT\b/.test(clean);
+}
+
+function preconnectIn(error: unknown, depth: number): boolean {
+  if (depth > 3 || typeof error !== "object" || error === null) return false;
+  if (preconnect(error)) return true;
+  return preconnectIn(fields(error).cause, depth + 1);
+}
+
+/** A timeout, an abort, or words that do not say the sender refused. Addresses in the text are ignored. */
+function textUnclear(text: string): boolean {
+  const clean = withoutAddresses(text).replace(/ConnectTimeoutError/g, " ");
+  return /hook timeout after \d+ms/i.test(clean)
+    || /\btimed out\b/i.test(clean)
+    || /\btimeout\b/i.test(clean)
+    || /\baborted?\b/i.test(clean)
+    || clean.includes("AbortError")
+    || clean.includes("HookTimeoutError")
+    || clean.includes("TimeoutError");
+}
+
+/**
+ * Whether this throw is not a clear refusal. EmDash's email:deliver deadline races the provider
+ * and does not stop it, so the message may already have been accepted. A connection that never
+ * opens is a refusal. The recipient's address does not decide which one this is.
+ */
+function handoffUnclear(error: unknown, depth = 0): boolean {
+  if (depth > 3 || typeof error !== "object" || error === null) return true;
+  const { name, message, code, cause } = fields(error);
+  // Verified before the words are read, so a quoted address cannot hide a refusal or invent a timeout.
+  if (preconnect(error) || preconnectIn(cause, depth + 1)) return false;
+  if (UNCLEAR_NAMES.has(name) || UNCLEAR_CODES.has(code) || textUnclear(name) || textUnclear(code)) return true;
+  if (message.length === 0) return cause === undefined ? true : handoffUnclear(cause, depth + 1);
+  const words = senderWords(message);
+  // The bridge envelope is not the refusal. The sender's error is, with addresses taken out.
+  if (words === null || words.length === 0 || words === "Internal error" || textUnclear(words)) return true;
+  // A refusal wrapped around an unclear cause is still unclear: the inner outcome may have been accepted.
+  if (cause !== undefined && handoffUnclear(cause, depth + 1)) return true;
+  return false;
+}
+
+/**
+ * EmDash's Workerd sandbox exposes `ctx.email` whenever `email:send` is granted. With no
+ * `email:deliver` provider, `send` rejects: EmailNotConfiguredError from the pipeline, wrapped by
+ * the bridge as "No email provider is configured…", or "Email is not configured. No email provider
+ * is available." when the host has no send callback. That is not a delivery failure.
+ */
+function unconfiguredSender(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    if ("name" in error && error.name === "EmailNotConfiguredError") return true;
+    if ("code" in error && error.code === "EMAIL_NOT_CONFIGURED") return true;
+  }
+  const message = typeof error === "string" ? error
+    : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" ? error.message
+    : "";
+  return /no email provider (?:is )?configured/i.test(message)
+    || /email is not configured/i.test(message)
+    || /no email provider is available/i.test(message);
+}
+
+/**
+ * The stop list was read before this claim. Read it again after the claim and before the email is
+ * handed to the sender. A buyer who stopped is left as `quiet` and is not emailed. A read that
+ * fails puts the order back to `before`, so the next run can check again without using a try.
+ */
+async function clearToSend(ctx: PluginContext, id: string, revision: string, before: ShippedOrder, quiet: ShippedOrder): Promise<boolean> {
+  try {
+    if (!(await stopped(ctx, before.email))) return true;
+  } catch (error) {
+    await shipped(ctx).compareAndSet(id, revision, before);
+    throw error;
+  }
+  await shipped(ctx).compareAndSet(id, revision, quiet);
+  return false;
+}
+
 /**
  * One hourly run: sends the request for each shipped order whose wait is over, oldest first.
  * An order is marked as asked before its email is handed over, by a write that only lands while it
- * still waits, so two runs at once never email one buyer twice. If the handover fails the order
- * waits again, and after three failures it is given up on. What is left of the hour's emails goes
- * to reminders.
+ * still waits, so two runs at once never email one buyer twice. A refusal that means no email
+ * provider is configured does not use a try: the order keeps waiting, and the owner's page says a
+ * sender is needed. If the sender otherwise refuses the handover the order waits again, and after
+ * three refusals it is given up on. The recipient's address does not decide that, and a connection
+ * that never opens is a refusal. A timeout after the connection, an abort, or a handover the sender
+ * does not refuse leaves the links in place and is not tried again: the message may already have
+ * been accepted. What is left of the hour's emails goes to reminders.
  */
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
   if (!(await requestsOn(ctx))) return { sent: 0, failed: 0, reminded: 0, reason: "off" };
@@ -234,7 +366,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   if (!addressed) return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
   const cutoff = now - (await requestDays(ctx)) * DAY_MS;
   const page = await shipped(ctx).query({ where: { state: "waiting" }, orderBy: { shippedAt: "asc" }, limit: RUN_MAX });
-  let sent = 0, failed = 0;
+  let sent = 0, failed = 0, held = 0;
   for (const { id } of page.items) {
     const stored = await shipped(ctx).getVersioned(id);
     const order = stored ? kept(stored.value) : null;
@@ -253,11 +385,27 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     }
     const secret = newSecret(), tries = (order.tries ?? 0) + 1;
     const asked: ShippedOrder = { ...order, state: "asked", askedAt: new Date(now).toISOString(), key: await keyOf(secret), tries };
-    if (!(await shipped(ctx).compareAndSet(id, stored.revision, asked)).applied) continue;
+    const claim = await shipped(ctx).compareAndSet(id, stored.revision, asked);
+    if (!claim.applied) continue;
+    // The buyer can stop after the check above, while this request is claimed, and before it is handed over.
+    // The email never went out, so the order is stopped and the claim is dropped.
+    if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "stopped" }))) continue;
     try {
       await sender.send(requestEmail(ctx, id, order, secret));
       sent++;
-    } catch {
+    } catch (error) {
+      if (unconfiguredSender(error)) {
+        // The sandbox object is present, but nothing can deliver yet. Put the order back as it waited.
+        await ctx.kv.set(NO_SENDER, true);
+        await putBack(ctx, id, order);
+        return { sent, failed, reminded: 0, reason: "no-sender" };
+      }
+      if (handoffUnclear(error)) {
+        held++;
+        // The sender may already have accepted it. The reason may hold the buyer's address, so it is not logged.
+        ctx.log.warn("A review request's handover ended without a refusal, so its links stay open and it is not sent again", { tries });
+        continue;
+      }
       failed++;
       // The reason may hold the buyer's address, so it is not logged.
       ctx.log.warn("A review request could not be handed to the store's email sender", { tries });
@@ -266,18 +414,27 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       if (again) await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: tries >= TRIES_MAX ? "failed" : "waiting" });
     }
   }
-  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed);
+  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held);
+  if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
+}
+
+/** Writes an order back after a claim that must not stand. The revision is read again, as a failed handover is. */
+async function putBack(ctx: PluginContext, id: string, order: ShippedOrder): Promise<void> {
+  const again = await shipped(ctx).getVersioned(id);
+  if (again) await shipped(ctx).compareAndSet(id, again.revision, order);
 }
 
 /**
  * The reminder half of the hourly run: for each order asked long enough ago, oldest first, one
  * reminder listing the products the buyer has not reviewed. An order is marked as reminded before
  * its email is handed over, as a request is, so two runs at once never remind one buyer twice.
+ * A refusal puts it back, including one that quotes the recipient and one from a connection that
+ * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number; noSender: boolean }> {
   let sent = 0, failed = 0;
-  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed };
+  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender: false };
   const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
   const page = await shipped(ctx).query({ where: { state: "asked" }, orderBy: { askedAt: "asc" }, limit: room });
   for (const { id } of page.items) {
@@ -297,11 +454,24 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     }
     const secret = newSecret(), remindTries = (order.remindTries ?? 0) + 1;
     const reminded: ShippedOrder = { ...order, state: "reminded", remindedAt: new Date(now).toISOString(), remindKey: await keyOf(secret), remindTries };
-    if (!(await shipped(ctx).compareAndSet(id, stored.revision, reminded)).applied) continue;
+    const claim = await shipped(ctx).compareAndSet(id, stored.revision, reminded);
+    if (!claim.applied) continue;
+    // The remaining reviews were read after the stop check. A stop saved in that time settles the
+    // order, sends nothing, and leaves the request email's review links open.
+    if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "settled" }))) continue;
     try {
       await sender.send(reminderEmail(ctx, id, order, open, secret));
       sent++;
-    } catch {
+    } catch (error) {
+      if (unconfiguredSender(error)) {
+        await ctx.kv.set(NO_SENDER, true);
+        await putBack(ctx, id, order);
+        return { sent, failed, noSender: true };
+      }
+      if (handoffUnclear(error)) {
+        ctx.log.warn("A review reminder's handover ended without a refusal, so its links stay open and it is not sent again", { tries: remindTries });
+        continue;
+      }
       failed++;
       ctx.log.warn("A review reminder could not be handed to the store's email sender", { tries: remindTries });
       const { remindedAt: _at, remindKey: _key, ...rest } = reminded;
@@ -309,7 +479,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       if (again) await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: remindTries >= TRIES_MAX ? "settled" : "asked" });
     }
   }
-  return { sent, failed };
+  return { sent, failed, noSender: false };
 }
 
 export interface RequestState { on: boolean; days: number; remind: boolean; remindDays: number; noSender: boolean; noAddress: boolean; waiting: number; asked: number; reminded: number; failed: number; stopped: number }

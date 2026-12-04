@@ -145,7 +145,7 @@ test("the built plugin reminds a 50-product order and the order behind it inside
   const { ctx, large, small } = await dueOrders();
   const watched = budget(ctx, FREE_QUERIES);
   await run(watched.ctx);
-  assert.equal(watched.queries, 10);
+  assert.equal(watched.queries, 12);
   assert.ok(watched.queries < FREE_QUERIES);
   assert.equal(ctx.sent.length, 2);
   assert.equal(ctx.sent[0].to, "large@example.test");
