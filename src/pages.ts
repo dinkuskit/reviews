@@ -136,6 +136,7 @@ export function reviewPage(id: string, review: Review, toast?: Toast, failure?: 
     confirm: { title: "Hide this review?", text: "Shoppers stop seeing it and it no longer counts in the product's rating. You can publish it again.", confirm: "Hide", deny: "Keep" } });
   if (review.status !== "spam") actions.elements.push({ type: "button", label: "Mark as spam", action_id: `spam:${id}`,
     confirm: { title: "Mark as spam?", text: "Shoppers stop seeing it and it no longer counts in the product's rating. You can publish it again.", confirm: "Mark as spam", deny: "Keep", style: "danger" } });
+  actions.elements.push({ type: "button", label: "Update the product's rating", action_id: `refresh:${id}` });
   actions.elements.push({ type: "button", label: "Back to reviews", action_id: "list", value: "all" });
   blocks.push(actions, { type: "divider" });
   blocks.push({ type: "form", block_id: `reply-${id}`,

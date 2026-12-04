@@ -8,7 +8,7 @@ From the sender you pick in Settings > Email, using your store's own address. Di
 
 **Can I edit or delete a review?**
 
-You can publish, hide or mark it as spam, and add one public reply. You cannot change a buyer's stars, words, name or date.
+You can publish, hide or mark it as spam, bring the product's rating up to date, and add one public reply. You cannot change a buyer's stars, words, name or date.
 
 **Does it track opens or clicks?**
 

@@ -88,7 +88,7 @@ rating and a review count.
 ## Built
 
 Review records and each product's rating in the store, the owner's Reviews
-page (publish, hide, mark as spam, one public reply, and the approve-first
+page (publish, hide, mark as spam, bring a product's rating up to date, one public reply, and the approve-first
 setting), two public read-only routes for the rating and the published
 reviews, the private courier inbox that takes in shipped orders and passes
 over a TEST shipment (`test: true`) without keeping it, the hourly

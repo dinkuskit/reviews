@@ -10,6 +10,23 @@ const press = (ctx, action_id, value) => admin(staff({ type: "block_action", act
 const submit = (ctx, action_id, values) => admin(staff({ type: "form_submit", action_id, values }), ctx);
 const ratingOf = async (ctx, product = "mug") => JSON.parse((await plugin.routes.rating.handler(shopper(`/rating?product=${product}`), ctx)).body.value).rating;
 const valid = response => { const checked = validateBlockResponse(response); assert.equal(checked.valid, true, JSON.stringify(checked.errors)); };
+/** A public read as the storefront receives it: HTTP 200 and the JSON body. */
+const publicGet = async (ctx, name, product) => {
+  const response = await plugin.routes[name].handler(shopper(`/${name}?product=${product}`), ctx);
+  assert.equal(response.status, 200);
+  return JSON.parse(response.body.value);
+};
+/** The derived rating write is refused, then storage answers again. The review write is left alone. */
+const blockRatingWrite = async (ctx, action) => {
+  const compareAndSet = ctx.storage.ratings.compareAndSet;
+  ctx.storage.ratings.compareAndSet = async () => ({ applied: false });
+  try {
+    await assert.rejects(action, /could not be brought up to date/);
+  } finally {
+    ctx.storage.ratings.compareAndSet = compareAndSet;
+  }
+};
+const actionIds = response => response.blocks.find(block => block.type === "actions").elements.map(button => button.action_id);
 
 test("the admin route is private and for Editors and Administrators", async () => {
   assert.equal(plugin.routes.admin.public, false);
@@ -67,7 +84,7 @@ test("hiding, marking as spam and publishing again move the product's rating wit
   const opened = await press(ctx, "open", "two");
   valid(opened);
   assert.match(text(opened), /Sam T\./);
-  assert.deepEqual(opened.blocks.find(block => block.type === "actions").elements.map(button => button.action_id), ["hide:two", "spam:two", "list"]);
+  assert.deepEqual(opened.blocks.find(block => block.type === "actions").elements.map(button => button.action_id), ["hide:two", "spam:two", "refresh:two", "list"]);
 
   const hidden = await press(ctx, "hide:two");
   valid(hidden);
@@ -207,4 +224,197 @@ test("a record that is not a review is never shown", async () => {
   const table = (await admin(staff({ type: "page_load" }), ctx)).blocks.find(block => block.type === "table");
   assert.deepEqual(table.rows.map(row => row.review.value), ["good"]);
   assert.equal((await press(ctx, "open", "bad-stars")).toast.message, "That review is no longer here.");
+});
+
+test("publish and hide with no fault count only the published reviews of that product", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "pending" }));
+  await ctx.storage.reviews.put("four", review({ stars: 4, status: "pending" }));
+  await ctx.storage.reviews.put("tent", review({ stars: 1, status: "pending", productId: "tent", productName: "Tent" }));
+  await press(ctx, "publish:five");
+  await press(ctx, "publish:four");
+  await press(ctx, "publish:tent");
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 4.5, scale_min: 1, scale_max: 5, count: 2 });
+  assert.deepEqual((await publicGet(ctx, "rating", "tent")).rating, { value: 1, scale_min: 1, scale_max: 5, count: 1 });
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["four", "five"]);
+
+  const hidden = await press(ctx, "hide:four");
+  valid(hidden);
+  assert.equal(hidden.toast.type, "success");
+  assert.equal((await ctx.storage.reviews.get("four")).status, "hidden");
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["five"]);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+  assert.deepEqual((await publicGet(ctx, "rating", "tent")).rating, { value: 1, scale_min: 1, scale_max: 5, count: 1 });
+});
+
+test("a retried hide leaves the review hidden and drops it from the product's rating", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "pending" }));
+  const published = await press(ctx, "publish:five");
+  assert.equal(published.toast.type, "success");
+  assert.deepEqual(await publicGet(ctx, "rating", "mug"), { productId: "mug", rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 } });
+
+  await blockRatingWrite(ctx, press(ctx, "hide:five"));
+  assert.equal((await ctx.storage.reviews.get("five")).status, "hidden");
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+
+  const before = await ctx.storage.reviews.get("five");
+  const retried = await press(ctx, "hide:five");
+  valid(retried);
+  assert.equal(retried.toast.message, "Hidden. It no longer counts in the product's rating.");
+  assert.equal(actionIds(retried).includes("hide:five"), false);
+  assert.equal(actionIds(retried).includes("refresh:five"), true);
+  assert.deepEqual(await ctx.storage.reviews.get("five"), before);
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+  assert.equal((await publicGet(ctx, "rating", "mug")).rating, null);
+  assert.equal((await ctx.storage.ratings.get("mug")).count, 0);
+});
+
+test("a hide retry still reconciles when the review write does not apply", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "hidden" }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1, turn: 3 });
+  const compareAndSet = ctx.storage.reviews.compareAndSet;
+  ctx.storage.reviews.compareAndSet = async () => ({ applied: false });
+  try {
+    const hidden = await press(ctx, "hide:five");
+    valid(hidden);
+    assert.equal(hidden.toast.message, "Hidden. It no longer counts in the product's rating.");
+    assert.equal((await ctx.storage.reviews.get("five")).status, "hidden");
+    assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+    assert.equal((await publicGet(ctx, "rating", "mug")).rating, null);
+  } finally {
+    ctx.storage.reviews.compareAndSet = compareAndSet;
+  }
+});
+
+test("a retried publish and a retried spam mark bring the rating into line", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "pending" }));
+  await ctx.storage.reviews.put("two", review({ stars: 2, status: "pending" }));
+  await blockRatingWrite(ctx, press(ctx, "publish:five"));
+  assert.equal((await ctx.storage.reviews.get("five")).status, "published");
+  assert.equal((await publicGet(ctx, "rating", "mug")).rating, null);
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["five"]);
+
+  const again = await press(ctx, "publish:five");
+  assert.match(again.toast.message, /Published\. It counts/);
+  assert.equal((await ctx.storage.reviews.get("five")).status, "published");
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+
+  await press(ctx, "publish:two");
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 3.5, scale_min: 1, scale_max: 5, count: 2 });
+  await blockRatingWrite(ctx, press(ctx, "spam:two"));
+  assert.equal((await ctx.storage.reviews.get("two")).status, "spam");
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["five"]);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 3.5, scale_min: 1, scale_max: 5, count: 2 });
+
+  const spammed = await press(ctx, "spam:two");
+  assert.match(spammed.toast.message, /Marked as spam/);
+  assert.equal((await ctx.storage.reviews.get("two")).status, "spam");
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["five"]);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+});
+
+test("after a failed hide, reloading the review offers a rating update that leaves the review hidden", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "pending", body: "Still hidden after reload." }));
+  await press(ctx, "publish:five");
+  await blockRatingWrite(ctx, press(ctx, "hide:five"));
+
+  const reloaded = await admin(staff({ type: "page_load" }), ctx);
+  valid(reloaded);
+  assert.match(text(reloaded), /⚪ Hidden/);
+  const opened = await press(ctx, "open", "five");
+  valid(opened);
+  assert.match(text(opened), /Still hidden after reload/);
+  const actions = actionIds(opened);
+  assert.equal(actions.includes("hide:five"), false);
+  assert.equal(actions.includes("publish:five"), true);
+  const update = opened.blocks.find(block => block.type === "actions").elements.find(button => button.action_id === "refresh:five");
+  assert.equal(update.label, "Update the product's rating");
+  assert.equal(update.confirm, undefined);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+
+  const before = await ctx.storage.reviews.get("five");
+  const updated = await press(ctx, "refresh:five");
+  valid(updated);
+  assert.equal(updated.toast.message, "The product's rating now counts only published reviews.");
+  assert.deepEqual(await ctx.storage.reviews.get("five"), before);
+  assert.equal(before.status, "hidden");
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+  assert.equal((await publicGet(ctx, "rating", "mug")).rating, null);
+  assert.equal((await ctx.storage.ratings.get("mug")).count, 0);
+});
+
+test("a rating update that cannot be saved leaves the review as it was", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "hidden" }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1, turn: 1 });
+  const before = await ctx.storage.reviews.get("five");
+  await blockRatingWrite(ctx, press(ctx, "refresh:five"));
+  assert.deepEqual(await ctx.storage.reviews.get("five"), before);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+});
+
+test("updating the rating of a review that is gone is said plainly", async () => {
+  const gone = await press(store(), "refresh:missing");
+  valid(gone);
+  assert.equal(gone.toast.message, "That review is no longer here.");
+});
+
+test("a rating saved without a turn still loads for the public routes", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("old", review({ stars: 5, status: "hidden", body: "Old hidden review." }));
+  await ctx.storage.reviews.put("kept", review({ stars: 4, status: "published", productId: "tent", productName: "Tent", body: "Old published review." }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1 });
+  await ctx.storage.ratings.put("tent", { value: 4, count: 1, turn: 2 });
+  assert.deepEqual(await publicGet(ctx, "rating", "mug"), { productId: "mug", rating: { value: 5, scale_min: 1, scale_max: 5, count: 1 } });
+  assert.deepEqual(await publicGet(ctx, "rating", "tent"), { productId: "tent", rating: { value: 4, scale_min: 1, scale_max: 5, count: 1 } });
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+  const tent = await publicGet(ctx, "list", "tent");
+  assert.deepEqual(tent.reviews.map(item => item.id), ["kept"]);
+  assert.equal(tent.reviews[0].body, "Old published review.");
+  assert.equal("orderId" in tent.reviews[0], false);
+  const opened = await press(ctx, "open", "old");
+  valid(opened);
+  assert.match(text(opened), /Old hidden review/);
+  assert.equal((await ctx.storage.reviews.get("old")).status, "hidden");
+  assert.deepEqual(await ctx.storage.ratings.get("tent"), { value: 4, count: 1, turn: 2 });
+});
+
+test("hiding a review that is already hidden brings a stored rating into line", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("old", review({ stars: 5, status: "hidden" }));
+  await ctx.storage.reviews.put("kept", review({ stars: 4, status: "published", productId: "tent", productName: "Tent" }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1 });
+  await ctx.storage.ratings.put("tent", { value: 4, count: 1, turn: 2 });
+  const before = await ctx.storage.reviews.get("old");
+  const hidden = await press(ctx, "hide:old");
+  valid(hidden);
+  assert.equal(hidden.toast.message, "Hidden. It no longer counts in the product's rating.");
+  assert.deepEqual(await ctx.storage.reviews.get("old"), before);
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+  assert.equal((await publicGet(ctx, "rating", "mug")).rating, null);
+  assert.equal((await ctx.storage.ratings.get("mug")).count, 0);
+  assert.deepEqual(await ctx.storage.ratings.get("tent"), { value: 4, count: 1, turn: 2 });
+});
+
+test("updating the product's rating recounts every published review already stored", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("five", review({ stars: 5, status: "published" }));
+  await ctx.storage.reviews.put("three", review({ stars: 3, status: "published" }));
+  await ctx.storage.reviews.put("hidden", review({ stars: 1, status: "hidden" }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1 });
+  const opened = await press(ctx, "open", "hidden");
+  valid(opened);
+  assert.equal(actionIds(opened).includes("refresh:hidden"), true);
+  const before = await ctx.storage.reviews.get("hidden");
+  const updated = await press(ctx, "refresh:hidden");
+  valid(updated);
+  assert.equal(updated.toast.type, "success");
+  assert.deepEqual(await ctx.storage.reviews.get("hidden"), before);
+  assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews.map(item => item.id), ["three", "five"]);
+  assert.deepEqual((await publicGet(ctx, "rating", "mug")).rating, { value: 4, scale_min: 1, scale_max: 5, count: 2 });
 });
