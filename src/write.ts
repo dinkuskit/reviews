@@ -39,7 +39,7 @@ const stopAsked = (input: Record<string, unknown>) => input.stop === "1" || inpu
 
 interface Opened { order: ShippedOrder; line: ShippedOrder["lines"][number]; reviewId: string }
 
-/** The order and product a link stands for, or null for any link that does not open one. */
+/** The order and product a link stands for, or null when the link does not open one. */
 async function open(ctx: PluginContext, link: Link): Promise<Opened | null> {
   const shipped = (ctx.storage as unknown as { shipped: { get(id: string): Promise<unknown> } }).shipped;
   const order = kept(await shipped.get(link.id));

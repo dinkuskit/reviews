@@ -74,6 +74,9 @@ const when = (value: unknown) => (typeof value === "string" && value.length <= 4
 export function shippedOrder(item: unknown, now: string): { id: string; order: ShippedOrder } | null {
   if (!record(item) || !record(item.data)) return null;
   const id = text(item.id, 200), data = item.data;
+  // A Commerce TEST order (`test: true`) is not a buyer's shipment. Nothing is kept, so no review
+  // request is sent and it cannot change a public rating. Deliver still moves the courier bookmark.
+  if (data.test === true) return null;
   const orderId = text(data.orderId, 200), shippedAt = when(data.shippedAt ?? item.at);
   const email = text(data.email, 254), name = text(data.name, 200);
   if (!id || !orderId || !shippedAt || !email || !/^[^\s@]+@[^\s@]+$/.test(email) || !name) return null;
@@ -119,6 +122,7 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   for (const item of items) {
     const found = shippedOrder(item, now);
     // Created only when absent: an order already here is left exactly as it is, so a repeated delivery changes nothing.
+    // A TEST order is not found, so nothing is kept, and the bookmark below still moves past it.
     if (found && (await shipped(ctx).compareAndSet(found.id, null, found.order)).applied) saved++;
   }
   // The bookmark moves only after the orders are saved, and only from the bookmark this batch was asked from,
