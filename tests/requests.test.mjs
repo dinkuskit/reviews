@@ -537,17 +537,17 @@ test("a stop saved while the remaining review is read is not handed to the sende
   await put(ctx, "control", { ...(await row(ctx, "control")), askedAt: new Date(Date.now() - 8 * DAY + 1000).toISOString() });
   const before = await row(ctx, "a");
   const tentReview = (await sha256(JSON.stringify(["order-1", "tent"]))).slice(0, 32);
-  const read = ctx.storage.reviews.get;
+  const read = ctx.storage.reviews.getMany;
   const readStop = ctx.storage.stops.get;
   const { mark, release, resume, reached } = gate();
   let parked = false, sawClaimedRecheck = false;
-  ctx.storage.reviews.get = async id => {
-    if (!parked && id === tentReview) {
+  ctx.storage.reviews.getMany = async ids => {
+    if (!parked && ids.includes(tentReview)) {
       parked = true;
       mark();
       await resume;
     }
-    return read(id);
+    return read(ids);
   };
   ctx.storage.stops.get = async id => {
     if ((await row(ctx, "a")).state === "reminded") sawClaimedRecheck = true;
@@ -564,7 +564,7 @@ test("a stop saved while the remaining review is read is not handed to the sende
   } finally {
     release();
     await running;
-    ctx.storage.reviews.get = read;
+    ctx.storage.reviews.getMany = read;
     ctx.storage.stops.get = readStop;
   }
   assert.equal(sawClaimedRecheck, true);

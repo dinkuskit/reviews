@@ -1,6 +1,6 @@
 import type { PluginContext } from "emdash/plugin";
 import type { ShippedOrder } from "./inbox.js";
-import { readReview } from "./reviews.js";
+import { readReviews } from "./reviews.js";
 
 /** The store's own page where a buyer writes a review; the store template draws it (see write.ts). */
 export const REVIEW_PAGE = "/review";
@@ -191,6 +191,16 @@ export function requestEmail(ctx: PluginContext, id: string, order: ShippedOrder
     ask: `Thank you for your order from ${store}. How was it? A review takes a minute and helps other shoppers.`,
     foot: `Each link works once and for ${LINK_DAYS} days. You are getting this email because you bought from ${store}.`,
   });
+}
+
+/** The products of this order with no review yet, in the order they were bought. */
+async function unreviewed(ctx: PluginContext, order: ShippedOrder): Promise<Line[]> {
+  const pending: { line: Line; id: string }[] = [];
+  for (const line of order.lines) pending.push({ line, id: await reviewIdOf(order.orderId, line.productId) });
+  const existing = await readReviews(ctx, pending.map(item => item.id));
+  const open: Line[] = [];
+  for (const item of pending) if (!existing.has(item.id)) open.push(item.line);
+  return open;
 }
 
 /** The reminder: the same email for the products the buyer has not reviewed yet, and it says it is the last. */
@@ -433,9 +443,10 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     if (!stored || !order || order.state !== "asked" || !order.askedAt) continue;
     if (!(Date.parse(order.askedAt) <= cutoff)) break;
     const late = Date.parse(order.askedAt) < cutoff - LATE_DAYS * DAY_MS;
-    const open: Line[] = [];
-    // A buyer who stopped review emails gets no reminder either.
-    if (!late && !(await stopped(ctx, order.email))) for (const line of order.lines) if (!(await readReview(ctx, await reviewIdOf(order.orderId, line.productId)))) open.push(line);
+    // One read for the whole order. A separate read per product spends Workers Free's 50
+    // queries on one large order before the reminder is sent, and every later order waits behind it.
+    // A buyer who stopped review emails gets no reminder either, and that check still comes first.
+    const open = !late && !(await stopped(ctx, order.email)) ? await unreviewed(ctx, order) : [];
     if (open.length === 0) {
       // Everything is reviewed, the buyer stopped review emails, or the reminder's turn passed long ago: nothing more is sent for this order.
       await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "settled" });
