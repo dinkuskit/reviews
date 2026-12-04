@@ -27,12 +27,20 @@ export const LINK_DAYS = 60;
 const RUN_MAX = 25;
 /**
  * Pages of stored rows one run reads while it looks for those emails. A stored TEST shipment is
- * not emailed. After the page walk the run marks each one it saw skipped, so a later hour does
- * not read it again and a long run of them cannot crowd a buyer out of every hour. The mark waits
- * until the walk is finished: changing a row while the pages are still being read would shift the
- * cursor and pass over a buyer. The cap keeps one run to this many reads.
+ * not emailed. During the walk, retained TEST rows are recognized straight from the page items
+ * without an extra read. After both walks finish, the run marks seen TEST rows skipped within a
+ * shared storage-query budget so Workers Free's 50-query ceiling is never exceeded and every hour
+ * commits cleanup progress without shifting a live cursor.
  */
 const SCAN_PAGES = 8;
+/**
+ * Storage-query ceiling for retained-TEST scanning and cleanup in one hourly run. Workers Free
+ * allows 50 D1 queries per invocation (including the 6 KV reads/writes for settings and notices);
+ * staying within 40 storage queries leaves headroom while draining a TEST backlog every hour.
+ */
+const TEST_QUERY_CEILING = 40;
+/** Queries reserved for the reminder walk before `sendDue` fetches additional pages. */
+const REMIND_QUERY_RESERVE = 12;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
 const TRIES_MAX = 3;
 /** An order whose turn passed this long ago (requests were off, or no sender) is no longer asked. */
@@ -228,7 +236,7 @@ export function reminderEmail(ctx: PluginContext, id: string, order: ShippedOrde
 
 export interface RunResult { sent: number; failed: number; reminded: number; reason?: "off" | "no-sender" | "no-address" }
 
-interface SeenTest { id: string; revision: string; value: Record<string, unknown> }
+interface QueryBudget { used: number }
 
 /** A stored row Commerce marked `test: true`. It is not a buyer's shipment. */
 function retainedTest(value: unknown): value is Record<string, unknown> {
@@ -236,29 +244,53 @@ function retainedTest(value: unknown): value is Record<string, unknown> {
   return (value as { test?: unknown }).test === true;
 }
 
+/** Alternates two queues so waiting and asked TEST backlogs both drain when present together. */
+function interleave(first: readonly string[], second: readonly string[]): string[] {
+  const out: string[] = [];
+  const max = Math.max(first.length, second.length);
+  for (let index = 0; index < max; index++) {
+    if (index < first.length) out.push(first[index]!);
+    if (index < second.length) out.push(second[index]!);
+  }
+  return out;
+}
+
 /**
- * Marks retained TEST shipments skipped once the page walk has finished. The shipment stays
- * stored, `test` stays true, and the row leaves the waiting and asked reads. No email is sent.
+ * Marks retained TEST shipments skipped once the page walks have finished, within the run's
+ * storage-query budget. Each shipment stays stored, `test` stays true, and the row leaves the
+ * waiting and asked reads. No email is sent.
  */
-async function skipRetainedTests(ctx: PluginContext, rows: readonly SeenTest[]): Promise<void> {
-  for (const row of rows) {
-    if (row.value.test !== true || row.value.state === "skipped") continue;
-    await shipped(ctx).compareAndSet(row.id, row.revision, { ...row.value, state: "skipped" });
+async function skipRetainedTests(ctx: PluginContext, ids: readonly string[], budget: QueryBudget): Promise<void> {
+  for (const id of ids) {
+    if (budget.used + 2 > TEST_QUERY_CEILING) return;
+    budget.used += 1;
+    const stored = await shipped(ctx).getVersioned(id);
+    if (!stored || !retainedTest(stored.value) || stored.value.state === "skipped") continue;
+    budget.used += 1;
+    await shipped(ctx).compareAndSet(id, stored.revision, { ...stored.value, state: "skipped" });
   }
 }
 
 /**
  * Reads one stored state oldest first, a page at a time. `visit` returns true to stop the run
- * (the hour's emails are used, or the next order is still inside its wait). A row `visit` skips
- * stays stored. The same cursor twice, an empty page, or SCAN_PAGES ends the walk.
+ * (the hour's emails are used, or the next order is still inside its wait). Page 0 always runs;
+ * extra pages stop once `budget.used` reaches `walkCeiling` so cleanup still has query room left.
+ * The same cursor twice, an empty page, or SCAN_PAGES ends the walk.
  */
-async function walkPages(load: (cursor?: string) => Promise<StoredPage>, visit: (id: string) => Promise<boolean>): Promise<void> {
+async function walkPages(
+  load: (cursor?: string) => Promise<StoredPage>,
+  visit: (id: string, data: unknown) => Promise<boolean>,
+  budget: QueryBudget,
+  walkCeiling: number,
+): Promise<void> {
   let cursor: string | undefined;
   for (let page = 0; page < SCAN_PAGES; page++) {
+    if (page > 0 && budget.used >= walkCeiling) return;
+    budget.used += 1;
     const found = await load(cursor);
     let stop = false;
-    for (const { id } of found.items) {
-      if (await visit(id)) { stop = true; break; }
+    for (const { id, data } of found.items) {
+      if (await visit(id, data)) { stop = true; break; }
     }
     if (stop || found.items.length === 0 || !found.hasMore || !found.cursor || found.cursor === cursor) return;
     cursor = found.cursor;
@@ -382,13 +414,16 @@ function unconfiguredSender(error: unknown): boolean {
  * handed to the sender. A buyer who stopped is left as `quiet` and is not emailed. A read that
  * fails puts the order back to `before`, so the next run can check again without using a try.
  */
-async function clearToSend(ctx: PluginContext, id: string, revision: string, before: ShippedOrder, quiet: ShippedOrder): Promise<boolean> {
+async function clearToSend(ctx: PluginContext, id: string, revision: string, before: ShippedOrder, quiet: ShippedOrder, budget: QueryBudget): Promise<boolean> {
   try {
+    budget.used += 1;
     if (!(await stopped(ctx, before.email))) return true;
   } catch (error) {
+    budget.used += 1;
     await shipped(ctx).compareAndSet(id, revision, before);
     throw error;
   }
+  budget.used += 1;
   await shipped(ctx).compareAndSet(id, revision, quiet);
   return false;
 }
@@ -416,15 +451,22 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   if (!addressed) return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
   const cutoff = now - (await requestDays(ctx)) * DAY_MS;
   let sent = 0, failed = 0, held = 0, noSender = false;
-  const seen: SeenTest[] = [];
+  const budget: QueryBudget = { used: 0 };
+  const seen: string[] = [];
   await walkPages(
     cursor => shipped(ctx).query({ where: { state: "waiting" }, orderBy: { shippedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
-    async id => {
+    async (id, data) => {
       if (sent + failed + held >= RUN_MAX) return true;
+      // A stored TEST shipment is not a buyer's order. Recognize it from the page item without an
+      // extra read, and mark it skipped after the walks finish within the run's query budget.
+      if (retainedTest(data)) {
+        seen.push(id);
+        return false;
+      }
+      budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
-      // A stored TEST shipment is not a buyer's order. Keep reading; it is marked skipped after this walk.
       if (stored && retainedTest(stored.value)) {
-        seen.push({ id, revision: stored.revision, value: stored.value });
+        seen.push(id);
         return false;
       }
       const order = stored ? kept(stored.value) : null;
@@ -433,21 +475,25 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       if (!(Date.parse(order.shippedAt) <= cutoff)) return true;
       if (Date.parse(order.shippedAt) < cutoff - LATE_DAYS * DAY_MS) {
         // Its turn passed long ago; a request now would arrive months after the order.
+        budget.used += 1;
         await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "missed" });
         return false;
       }
+      budget.used += 1;
       if (await stopped(ctx, order.email)) {
         // The buyer stopped review emails from this store: this order is never asked.
+        budget.used += 1;
         await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "stopped" });
         return false;
       }
       const secret = newSecret(), tries = (order.tries ?? 0) + 1;
       const asked: ShippedOrder = { ...order, state: "asked", askedAt: new Date(now).toISOString(), key: await keyOf(secret), tries };
+      budget.used += 1;
       const claim = await shipped(ctx).compareAndSet(id, stored.revision, asked);
       if (!claim.applied) return false;
       // The buyer can stop after the check above, while this request is claimed, and before it is handed over.
       // The email never went out, so the order is stopped and the claim is dropped.
-      if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "stopped" }))) return false;
+      if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "stopped" }, budget))) return false;
       try {
         await sender.send(requestEmail(ctx, id, order, secret));
         sent++;
@@ -455,7 +501,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         if (unconfiguredSender(error)) {
           // The sandbox object is present, but nothing can deliver yet. Put the order back as it waited.
           await ctx.kv.set(NO_SENDER, true);
-          await putBack(ctx, id, order);
+          await putBack(ctx, id, order, budget);
           noSender = true;
           return true;
         }
@@ -469,23 +515,36 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         // The reason may hold the buyer's address, so it is not logged.
         ctx.log.warn("A review request could not be handed to the store's email sender", { tries });
         const { askedAt: _at, key: _key, ...rest } = asked;
+        budget.used += 1;
         const again = await shipped(ctx).getVersioned(id);
-        if (again) await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: tries >= TRIES_MAX ? "failed" : "waiting" });
+        if (again) {
+          budget.used += 1;
+          await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: tries >= TRIES_MAX ? "failed" : "waiting" });
+        }
       }
       return sent + failed + held >= RUN_MAX;
     },
+    budget,
+    TEST_QUERY_CEILING - REMIND_QUERY_RESERVE,
   );
-  await skipRetainedTests(ctx, seen);
-  if (noSender) return { sent, failed, reminded: 0, reason: "no-sender" };
-  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held);
+  if (noSender) {
+    await skipRetainedTests(ctx, seen, budget);
+    return { sent, failed, reminded: 0, reason: "no-sender" };
+  }
+  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget);
+  await skipRetainedTests(ctx, interleave(seen, reminders.seen), budget);
   if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
 }
 
 /** Writes an order back after a claim that must not stand. The revision is read again, as a failed handover is. */
-async function putBack(ctx: PluginContext, id: string, order: ShippedOrder): Promise<void> {
+async function putBack(ctx: PluginContext, id: string, order: ShippedOrder, budget: QueryBudget): Promise<void> {
+  budget.used += 1;
   const again = await shipped(ctx).getVersioned(id);
-  if (again) await shipped(ctx).compareAndSet(id, again.revision, order);
+  if (again) {
+    budget.used += 1;
+    await shipped(ctx).compareAndSet(id, again.revision, order);
+  }
 }
 
 /**
@@ -495,19 +554,25 @@ async function putBack(ctx: PluginContext, id: string, order: ShippedOrder): Pro
  * A refusal puts it back, including one that quotes the recipient and one from a connection that
  * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number): Promise<{ sent: number; failed: number; noSender: boolean }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[] }> {
   let sent = 0, failed = 0, held = 0, noSender = false;
-  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender };
+  const seen: string[] = [];
+  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender, seen };
   const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
-  const seen: SeenTest[] = [];
   await walkPages(
     cursor => shipped(ctx).query({ where: { state: "asked" }, orderBy: { askedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
-    async id => {
+    async (id, data) => {
       if (sent + failed + held >= room) return true;
+      // A stored TEST shipment is not a buyer's order. Recognize it from the page item without an
+      // extra read, and mark it skipped after the walks finish within the run's query budget.
+      if (retainedTest(data)) {
+        seen.push(id);
+        return false;
+      }
+      budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
-      // A stored TEST shipment is not a buyer's order. Keep reading; it is marked skipped after this walk.
       if (stored && retainedTest(stored.value)) {
-        seen.push({ id, revision: stored.revision, value: stored.value });
+        seen.push(id);
         return false;
       }
       const order = stored ? kept(stored.value) : null;
@@ -517,26 +582,35 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       // One read for the whole order. A separate read per product spends Workers Free's 50
       // queries on one large order before the reminder is sent, and every later order waits behind it.
       // A buyer who stopped review emails gets no reminder either, and that check still comes first.
-      const open = !late && !(await stopped(ctx, order.email)) ? await unreviewed(ctx, order) : [];
+      let open: Line[] = [];
+      if (!late) {
+        budget.used += 1;
+        if (!(await stopped(ctx, order.email))) {
+          if (order.lines.length > 0) budget.used += 1;
+          open = await unreviewed(ctx, order);
+        }
+      }
       if (open.length === 0) {
         // Everything is reviewed, the buyer stopped review emails, or the reminder's turn passed long ago: nothing more is sent for this order.
+        budget.used += 1;
         await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "settled" });
         return false;
       }
       const secret = newSecret(), remindTries = (order.remindTries ?? 0) + 1;
       const reminded: ShippedOrder = { ...order, state: "reminded", remindedAt: new Date(now).toISOString(), remindKey: await keyOf(secret), remindTries };
+      budget.used += 1;
       const claim = await shipped(ctx).compareAndSet(id, stored.revision, reminded);
       if (!claim.applied) return false;
       // The remaining reviews were read after the stop check. A stop saved in that time settles the
       // order, sends nothing, and leaves the request email's review links open.
-      if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "settled" }))) return false;
+      if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "settled" }, budget))) return false;
       try {
         await sender.send(reminderEmail(ctx, id, order, open, secret));
         sent++;
       } catch (error) {
         if (unconfiguredSender(error)) {
           await ctx.kv.set(NO_SENDER, true);
-          await putBack(ctx, id, order);
+          await putBack(ctx, id, order, budget);
           noSender = true;
           return true;
         }
@@ -548,14 +622,19 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
         failed++;
         ctx.log.warn("A review reminder could not be handed to the store's email sender", { tries: remindTries });
         const { remindedAt: _at, remindKey: _key, ...rest } = reminded;
+        budget.used += 1;
         const again = await shipped(ctx).getVersioned(id);
-        if (again) await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: remindTries >= TRIES_MAX ? "settled" : "asked" });
+        if (again) {
+          budget.used += 1;
+          await shipped(ctx).compareAndSet(id, again.revision, { ...rest, state: remindTries >= TRIES_MAX ? "settled" : "asked" });
+        }
       }
       return sent + failed + held >= room;
     },
+    budget,
+    TEST_QUERY_CEILING - 2,
   );
-  await skipRetainedTests(ctx, seen);
-  return { sent, failed, noSender };
+  return { sent, failed, noSender, seen };
 }
 
 export interface RequestState { on: boolean; days: number; remind: boolean; remindDays: number; noSender: boolean; noAddress: boolean; waiting: number; asked: number; reminded: number; failed: number; stopped: number }
