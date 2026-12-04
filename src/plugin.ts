@@ -40,9 +40,9 @@ const plugin: SandboxedPlugin = {
   routes: {
     // Editors and Administrators; lower roles do not see Reviews.
     admin: { public: false, permission: "content:edit_any", methods: ["POST"], handler: reviewsAdmin },
-    // What any shopper sees on a product page (reviews-public-read-20261122). Read only.
+    // What a shopper sees on a product page (reviews-public-read-20261122). Read only.
     rating: { public: true, methods: ["GET"], response: "raw", request: { body: "none" }, handler: read(publicRating) },
-    // The store's courier only (plugin-communication-rule-20261122): private, and it refuses any signed-in caller.
+    // The store's courier only (plugin-communication-rule-20261122): private, and it refuses a signed-in caller.
     "courier/inbox": { public: false, permission: "plugins:manage", methods: ["POST"], handler: courierInbox },
     // What the store's /review page asks and hands over from inside the store's server (reviews-review-page-on-store-20261122).
     // Public, and each needs the secret from the request email.

@@ -3,7 +3,7 @@ import { listReviews, readRating } from "./reviews.js";
 import type { Rating } from "./rating.js";
 
 /**
- * What the storefront, the store's catalog feed and any agent may read: each product's rating and
+ * What the storefront, the store's catalog feed and an agent may read: each product's rating and
  * its published reviews. Only what a shopper sees on the product page is here. The order a review
  * came from, held, hidden and spam reviews, and anything about the buyer beyond the name they chose
  * are never returned.

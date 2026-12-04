@@ -37,6 +37,8 @@ export interface Review {
 
 interface Collection<T> {
   get(id: string): Promise<T | null>;
+  /** Every id in one read. A missing id is absent. */
+  getMany(ids: string[]): Promise<Map<string, T>>;
   put(id: string, data: T): Promise<void>;
   delete(id: string): Promise<boolean>;
   count(where?: Record<string, unknown>): Promise<number>;
@@ -71,6 +73,23 @@ export function review(value: unknown): Review | null {
 
 export async function readReview(ctx: PluginContext, id: string): Promise<Review | null> {
   return review(await reviews(ctx).get(id));
+}
+
+/**
+ * The reviews stored under these ids, in one read. A missing row, or a row that is not a review,
+ * is left out, the same as reading each id on its own.
+ */
+export async function readReviews(ctx: PluginContext, ids: string[]): Promise<Map<string, Review>> {
+  const found = new Map<string, Review>();
+  if (ids.length === 0) return found;
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) if (!seen.has(id)) { seen.add(id); unique.push(id); }
+  for (const [id, value] of await reviews(ctx).getMany(unique)) {
+    const row = review(value);
+    if (row) found.set(id, row);
+  }
+  return found;
 }
 
 export interface Listed { id: string; review: Review }
@@ -145,25 +164,37 @@ export async function refreshRating(ctx: PluginContext, productId: string): Prom
 
 /**
  * Changes one review with a write that only lands if nobody changed it meanwhile, then brings the
- * product's rating up to date. Returns the review as saved, or null when it is gone or just changed.
+ * product's rating up to date when the status changed. With `bringRatingUpToDate`, the rating is
+ * worked out again from the published reviews even when the review was already in the asked-for
+ * state, so a retry finishes a rating write that failed the first time. Returns the review as
+ * saved, or null when it is gone or just changed.
  */
-async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review): Promise<Review | null> {
+async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review, bringRatingUpToDate = false): Promise<Review | null> {
   const stored = await reviews(ctx).getVersioned(id);
   const current = stored ? review(stored.value) : null;
   if (!stored || !current) return null;
   const next = edit(current);
-  if (!(await reviews(ctx).compareAndSet(id, stored.revision, next)).applied) return null;
-  if (next.status !== current.status) await refreshRating(ctx, next.productId);
+  const already = next.status === current.status;
+  if (!(await reviews(ctx).compareAndSet(id, stored.revision, next)).applied) {
+    if (!bringRatingUpToDate) return null;
+    const latest = await readReview(ctx, id);
+    if (!latest || latest.status !== next.status) return null;
+    await refreshRating(ctx, latest.productId);
+    return latest;
+  }
+  if (bringRatingUpToDate || !already) await refreshRating(ctx, next.productId);
   return next;
 }
 
 /**
  * The owner's whole power over a review's visibility: publish it, hide it, or mark it as spam.
  * The stars, the words, the name and the date are copied over untouched; no owner action can change them.
+ * A repeat of the same action still brings the product's rating into line with the published reviews.
  */
 export function setStatus(ctx: PluginContext, id: string, status: Exclude<Status, "pending">): Promise<Review | null> {
   if (status !== "published" && status !== "hidden" && status !== "spam") throw new TypeError("a review can be published, hidden or marked as spam");
-  return change(ctx, id, current => ({ ...current, status }));
+  // The rating is brought up to date even when the review is already published, hidden or spam.
+  return change(ctx, id, current => ({ ...current, status }), true);
 }
 
 /** The owner's one public reply; saving again replaces it, and empty text takes it away. */

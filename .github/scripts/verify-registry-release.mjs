@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const DEFAULT_REGISTRY_URL = "https://emdash-registry.pages.dev";
 const RELEASE_COLLECTION = "com.emdashcms.experimental.package.release";
@@ -59,13 +62,31 @@ export function recordMatches(value, expected) {
   return { ok: reasons.length === 0, reasons };
 }
 
+function pathInside(root, target) {
+  const rel = relative(root, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel;
+}
+
+async function readRepoFile(file) {
+  if (typeof file !== "string" || file.length === 0 || file.includes("\0")) {
+    throw new Error("Artifact path leaves its allowed root");
+  }
+  const base = await realpath(REPO_ROOT);
+  const resolved = resolve(base, file);
+  if (pathInside(base, resolved) === null) throw new Error("Artifact path leaves its allowed root");
+  const real = await realpath(resolved);
+  if (pathInside(base, real) === null) throw new Error("Artifact path leaves its allowed root");
+  return readFile(real);
+}
+
 export async function expectedListingMedia(manifestPath) {
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const manifest = JSON.parse((await readRepoFile(manifestPath)).toString("utf8"));
   const media = {};
   for (const slot of ["icon", "banner", "screenshots"]) {
     const entries = slot === "screenshots" ? manifest.release?.artifacts?.screenshots ?? [] : manifest.release?.artifacts?.[slot] ? [manifest.release.artifacts[slot]] : [];
     media[slot] = await Promise.all(entries.map(async ({ file }) => {
-      const bytes = await readFile(file);
+      const bytes = await readRepoFile(file);
       const contentType = /\.webp$/i.test(file) ? "image/webp" : /\.png$/i.test(file) ? "image/png" : "image/jpeg";
       return { checksum: computePackageChecksum(bytes), size: bytes.length, contentType };
     }));
@@ -73,21 +94,55 @@ export async function expectedListingMedia(manifestPath) {
   return media;
 }
 
+function publisherDocumentUrl(publisherDid) {
+  if (typeof publisherDid !== "string" || publisherDid.length > 2048 || /[\s#?\\@%/]/.test(publisherDid) || publisherDid.includes("..")) {
+    throw new Error(`unsupported publisher DID method: ${publisherDid}`);
+  }
+  if (/^did:plc:[a-z2-7]+$/.test(publisherDid)) return `https://plc.directory/${publisherDid}`;
+  if (publisherDid.startsWith("did:web:")) {
+    const rest = publisherDid.slice("did:web:".length);
+    if (!/^[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?::[A-Za-z0-9._~-]+)*$/.test(rest)) {
+      throw new Error(`unsupported publisher DID method: ${publisherDid}`);
+    }
+    return `https://${rest.split(":").join("/")}/.well-known/did.json`;
+  }
+  throw new Error(`unsupported publisher DID method: ${publisherDid}`);
+}
+
 export async function resolvePdsEndpoint(publisherDid, fetchImpl = fetch) {
-  const url = publisherDid.startsWith("did:plc:")
-    ? `https://plc.directory/${publisherDid}`
-    : publisherDid.startsWith("did:web:")
-      ? `https://${publisherDid.slice("did:web:".length).split(":").join("/")}/.well-known/did.json`
-      : null;
-  if (!url) throw new Error(`unsupported publisher DID method: ${publisherDid}`);
+  const url = publisherDocumentUrl(publisherDid);
   const response = await fetchImpl(url);
   if (!response.ok) throw new Error(`DID resolution failed with HTTP ${response.status}`);
   const document = await response.json();
   const service = document?.service?.find(
     (entry) => entry?.id === "#atproto_pds" || entry?.id === `${publisherDid}#atproto_pds`,
   );
-  if (!service?.serviceEndpoint) throw new Error("publisher DID has no #atproto_pds service");
-  return service.serviceEndpoint;
+  if (typeof service?.serviceEndpoint !== "string") throw new Error("publisher DID has no #atproto_pds service");
+  let endpoint;
+  try {
+    endpoint = new URL(service.serviceEndpoint);
+  } catch {
+    throw new Error("publisher PDS endpoint is not an https URL");
+  }
+  endpoint.search = "";
+  endpoint.hash = "";
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || !endpoint.hostname) {
+    throw new Error("publisher PDS endpoint is not an https URL");
+  }
+  return endpoint.href;
+}
+
+// Byte verification is the release gate. A publisher DID without the bundle
+// file, or a bundle file without the DID, must not fall through to the
+// version-only registry index check.
+export function planVerification({ publisherDid, bundleFile, slug, version }) {
+  if (!slug || !version) {
+    throw new Error("Both --slug and --version (or <publisher-did> <slug@version> <bundle-file>) are required.");
+  }
+  const did = typeof publisherDid === "string" && publisherDid.trim() !== "";
+  const bundle = typeof bundleFile === "string" && bundleFile.trim() !== "";
+  if (did !== bundle) throw new Error("Verifying bundle bytes needs both the publisher DID and the bundle file.");
+  return did ? "pds" : "registry";
 }
 
 export async function fetchReleaseRecord(pds, publisherDid, slug, version, fetchImpl = fetch) {
@@ -312,11 +367,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.argv.slice(2),
   );
 
-  if (!slug || !version) {
-    throw new Error("Both --slug and --version (or <publisher-did> <slug@version> <bundle-file>) are required.");
-  }
-
-  if (publisherDid && bundleFile) {
+  if (planVerification({ publisherDid, bundleFile, slug, version }) === "pds") {
     await verifyPdsRelease({ publisherDid, slug, version, bundleFile, mediaManifest, attempts, delayMs });
   } else {
     await verifyRegistryHttp({ registryUrl, slug, version, attempts, delayMs });
