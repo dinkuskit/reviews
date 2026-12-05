@@ -45,8 +45,8 @@ const REMIND_QUERY_RESERVE = 12;
 const ORDER_REQUEST_QUERIES = 6;
 /** Worst-case storage queries for one asked order: read, stop check, bulk review read, claim, post-claim stop check, and rollback. */
 const ORDER_REMINDER_QUERIES = 7;
-/** Storage queries needed to mark one retained TEST row skipped (`getVersioned` + `compareAndSet`). */
-const SKIP_TEST_QUERIES = 2;
+/** Storage queries needed to close a row (`getVersioned` + `compareAndSet`). */
+const CLOSE_ROW_QUERIES = 2;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
 const TRIES_MAX = 3;
 /** An order whose turn passed this long ago (requests were off, or no sender) is no longer asked. */
@@ -250,9 +250,9 @@ function retainedTest(value: unknown): value is Record<string, unknown> {
   return (value as { test?: unknown }).test === true;
 }
 
-/** Alternates two queues so waiting and asked TEST backlogs both drain when present together. */
-function interleave(first: readonly string[], second: readonly string[]): string[] {
-  const out: string[] = [];
+/** Alternates two cleanup queues so neither has to wait for the other to empty first. */
+function interleave<T>(first: readonly T[], second: readonly T[]): T[] {
+  const out: T[] = [];
   const max = Math.max(first.length, second.length);
   for (let index = 0; index < max; index++) {
     if (index < first.length) out.push(first[index]!);
@@ -268,12 +268,45 @@ function interleave(first: readonly string[], second: readonly string[]): string
  */
 async function skipRetainedTests(ctx: PluginContext, ids: readonly string[], budget: QueryBudget): Promise<void> {
   for (const id of ids) {
-    if (budget.used + SKIP_TEST_QUERIES > TEST_QUERY_CEILING) return;
+    if (budget.used + CLOSE_ROW_QUERIES > TEST_QUERY_CEILING) return;
     budget.used += 1;
     const stored = await shipped(ctx).getVersioned(id);
     if (!stored || !retainedTest(stored.value) || stored.value.state === "skipped") continue;
     budget.used += 1;
     await shipped(ctx).compareAndSet(id, stored.revision, { ...stored.value, state: "skipped" });
+  }
+}
+
+type ExpiredQueue = { field: "shippedAt" | "askedAt"; before: number };
+
+/** Only spend leftover queries closing old rows; they must not use up the mail walk. */
+async function closeExpiredMail(ctx: PluginContext, budget: QueryBudget, queues: readonly ExpiredQueue[]): Promise<void> {
+  const found = [];
+  for (const { field, before } of queues) {
+    const remaining = TEST_QUERY_CEILING - budget.used;
+    if (remaining < 1 + CLOSE_ROW_QUERIES) break;
+    const [state, closed] = field === "shippedAt" ? ["waiting", "missed"] : ["asked", "settled"];
+    budget.used += 1;
+    const page = await shipped(ctx).query({
+      where: { state, [field]: { lt: new Date(before).toISOString() } },
+      orderBy: { [field]: "asc" }, limit: Math.floor((remaining - 1) / CLOSE_ROW_QUERIES),
+    });
+    found.push(page.items.map(({ id }) => ({ id, field, before, state, closed })));
+  }
+  // Give both expired queues a turn when there is enough budget to read and close in both.
+  const [waiting = [], asked = []] = found;
+  for (const item of interleave(waiting, asked)) {
+    if (budget.used + CLOSE_ROW_QUERIES > TEST_QUERY_CEILING) return;
+    budget.used += 1;
+    const stored = await shipped(ctx).getVersioned(item.id);
+    if (!stored) continue;
+    const value = stored.value;
+    const test = retainedTest(value);
+    const order = test ? value : kept(value);
+    const date = order?.[item.field];
+    if (order?.state !== item.state || typeof date !== "string" || !(Date.parse(date) < item.before)) continue;
+    budget.used += 1;
+    await shipped(ctx).compareAndSet(item.id, stored.revision, { ...order, state: test ? "skipped" : item.closed });
   }
 }
 
@@ -456,11 +489,16 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   await ctx.kv.set(NO_ADDRESS, !addressed);
   if (!addressed) return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
   const cutoff = now - (await requestDays(ctx)) * DAY_MS;
+  const expiresBefore = cutoff - LATE_DAYS * DAY_MS;
   let sent = 0, failed = 0, held = 0, noSender = false;
   const budget: QueryBudget = { used: 0 };
   const seen: string[] = [];
   await walkPages(
-    cursor => shipped(ctx).query({ where: { state: "waiting" }, orderBy: { shippedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
+    cursor => shipped(ctx).query({
+      // Courier normalizes shippedAt to ISO, so this range keeps the same inclusive cutoff as Date.parse.
+      where: { state: "waiting", shippedAt: { gte: new Date(expiresBefore).toISOString() } },
+      orderBy: { shippedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}),
+    }),
     async (id, data) => {
       if (sent + failed + held >= RUN_MAX) return true;
       // A stored TEST shipment is not a buyer's order. Recognize it from the page item without an
@@ -471,7 +509,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       }
       // Reserve the full worst-case query cost of this order, plus Page 0 of `remindDue` and at
       // least one deferred TEST skip when TEST rows were seen, so an order is never half-claimed.
-      const reserve = 1 + (seen.length > 0 ? SKIP_TEST_QUERIES : 0);
+      const reserve = 1 + (seen.length > 0 ? CLOSE_ROW_QUERIES : 0);
       if (budget.used + ORDER_REQUEST_QUERIES + reserve > TEST_QUERY_CEILING) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
@@ -481,14 +519,10 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       }
       const order = stored ? kept(stored.value) : null;
       if (!stored || !order || order.state !== "waiting") return false;
+      const shippedAt = Date.parse(order.shippedAt);
       // Oldest first, so the first order still inside its wait ends the run.
-      if (!(Date.parse(order.shippedAt) <= cutoff)) return true;
-      if (Date.parse(order.shippedAt) < cutoff - LATE_DAYS * DAY_MS) {
-        // Its turn passed long ago; a request now would arrive months after the order.
-        budget.used += 1;
-        await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "missed" });
-        return false;
-      }
+      if (!(shippedAt <= cutoff)) return true;
+      if (shippedAt < expiresBefore) return false;
       budget.used += 1;
       if (await stopped(ctx, order.email)) {
         // The buyer stopped review emails from this store: this order is never asked.
@@ -544,6 +578,9 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget, seen.length > 0);
   await skipRetainedTests(ctx, interleave(seen, reminders.seen), budget);
   if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
+  const expired: ExpiredQueue[] = [{ field: "shippedAt", before: expiresBefore }];
+  if (reminders.expiresBefore !== undefined) expired.push({ field: "askedAt", before: reminders.expiresBefore });
+  await closeExpiredMail(ctx, budget, expired);
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
 }
 
@@ -564,13 +601,17 @@ async function putBack(ctx: PluginContext, id: string, order: ShippedOrder, budg
  * A refusal puts it back, including one that quotes the recipient and one from a connection that
  * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[] }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[]; expiresBefore?: number }> {
   let sent = 0, failed = 0, held = 0, noSender = false;
   const seen: string[] = [];
   if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender, seen };
   const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
+  const expiresBefore = cutoff - LATE_DAYS * DAY_MS;
   await walkPages(
-    cursor => shipped(ctx).query({ where: { state: "asked" }, orderBy: { askedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}) }),
+    cursor => shipped(ctx).query({
+      where: { state: "asked", askedAt: { gte: new Date(expiresBefore).toISOString() } },
+      orderBy: { askedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}),
+    }),
     async (id, data) => {
       if (sent + failed + held >= room) return true;
       // A stored TEST shipment is not a buyer's order. Recognize it from the page item without an
@@ -581,7 +622,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       }
       // Reserve the full worst-case query cost of this reminder, plus at least one deferred TEST
       // skip when TEST rows were seen, so an order is never half-claimed or stranded.
-      const reserve = hasWaitingTests || seen.length > 0 ? SKIP_TEST_QUERIES : 0;
+      const reserve = hasWaitingTests || seen.length > 0 ? CLOSE_ROW_QUERIES : 0;
       if (budget.used + ORDER_REMINDER_QUERIES + reserve > TEST_QUERY_CEILING) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
@@ -591,21 +632,20 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       }
       const order = stored ? kept(stored.value) : null;
       if (!stored || !order || order.state !== "asked" || !order.askedAt) return false;
-      if (!(Date.parse(order.askedAt) <= cutoff)) return true;
-      const late = Date.parse(order.askedAt) < cutoff - LATE_DAYS * DAY_MS;
+      const askedAt = Date.parse(order.askedAt);
+      if (!(askedAt <= cutoff)) return true;
+      if (askedAt < expiresBefore) return false;
       // One read for the whole order. A separate read per product spends Workers Free's 50
       // queries on one large order before the reminder is sent, and every later order waits behind it.
       // A buyer who stopped review emails gets no reminder either, and that check still comes first.
       let open: Line[] = [];
-      if (!late) {
-        budget.used += 1;
-        if (!(await stopped(ctx, order.email))) {
-          if (order.lines.length > 0) budget.used += 1;
-          open = await unreviewed(ctx, order);
-        }
+      budget.used += 1;
+      if (!(await stopped(ctx, order.email))) {
+        if (order.lines.length > 0) budget.used += 1;
+        open = await unreviewed(ctx, order);
       }
       if (open.length === 0) {
-        // Everything is reviewed, the buyer stopped review emails, or the reminder's turn passed long ago: nothing more is sent for this order.
+        // Everything is reviewed or the buyer stopped review emails: nothing more is sent for this order.
         budget.used += 1;
         await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "settled" });
         return false;
@@ -646,9 +686,9 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       return sent + failed + held >= room;
     },
     budget,
-    TEST_QUERY_CEILING - SKIP_TEST_QUERIES,
+    TEST_QUERY_CEILING - CLOSE_ROW_QUERIES,
   );
-  return { sent, failed, noSender, seen };
+  return { sent, failed, noSender, seen, expiresBefore };
 }
 
 export interface RequestState { on: boolean; days: number; remind: boolean; remindDays: number; noSender: boolean; noAddress: boolean; waiting: number; asked: number; reminded: number; failed: number; stopped: number }

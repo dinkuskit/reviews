@@ -3,7 +3,11 @@
 function collection() {
   const rows = new Map();
   let clock = 0;
-  const matches = (data, where = {}) => Object.entries(where).every(([key, value]) => value === undefined || data[key] === value);
+  const matches = (data, where = {}) => Object.entries(where).every(([key, value]) => {
+    if (value == null || typeof value !== "object") return value === undefined || data[key] === value;
+    const field = data[key];
+    return field != null && (value.gte === undefined || field >= value.gte) && (value.lt === undefined || field < value.lt);
+  });
   return {
     rows,
     async get(id) { return rows.get(id)?.data ?? null; },
