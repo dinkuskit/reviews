@@ -1,7 +1,7 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import type { ShippedOrder } from "./inbox.js";
 import { holds, kept, opens, reviewIdOf, stop, stopped } from "./requests.js";
-import { addReview, approveFirst, readReview, BODY_MAX, NAME_MAX } from "./reviews.js";
+import { addReview, approveFirst, hasSavedBuyerReview, BODY_MAX, NAME_MAX } from "./reviews.js";
 
 /**
  * The plugin's side of the buyer's review page, reached only with the secret from a link in the
@@ -78,7 +78,7 @@ export async function writePage(route: SandboxedRouteContext, ctx: PluginContext
   const link = linkOf(input);
   const opened = link ? await open(ctx, link) : null;
   if (!opened) return refuse("CLOSED");
-  if (await readReview(ctx, opened.reviewId)) return { ok: true as const, state: "done" as const };
+  if (await hasSavedBuyerReview(ctx, opened.reviewId)) return { ok: true as const, state: "done" as const };
   return { ok: true as const, state: "open" as const, productId: opened.line.productId, productName: opened.line.productName,
     name: shownName(opened.order.name), anonymousName: ANONYMOUS, bodyMax: BODY_MAX, nameMax: NAME_MAX };
 }
@@ -101,7 +101,7 @@ export async function sendReview(route: SandboxedRouteContext, ctx: PluginContex
   const link = linkOf(input);
   const opened = link ? await open(ctx, link) : null;
   if (!opened) return refuse("CLOSED");
-  if (await readReview(ctx, opened.reviewId)) return { ok: true as const, result: "done" as const };
+  if (await hasSavedBuyerReview(ctx, opened.reviewId)) return { ok: true as const, result: "done" as const };
   const stars = typeof input.stars === "number" ? input.stars : typeof input.stars === "string" && /^[1-5]$/.test(input.stars) ? Number(input.stars) : NaN;
   const body = (typeof input.body === "string" ? input.body : "").replace(/\r\n?/g, "\n").trim();
   const name = (typeof input.name === "string" ? input.name : "").replace(/\s+/g, " ").trim();

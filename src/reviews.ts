@@ -33,6 +33,8 @@ export interface Review {
   orderId: string;
   /** The owner's one public reply. */
   reply?: { body: string; at: string };
+  /** Private: the buyer's review was saved but its derived rating was not yet confirmed. */
+  ratingPending?: true;
 }
 
 interface Collection<T> {
@@ -45,7 +47,7 @@ interface Collection<T> {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number; cursor?: string }):
     Promise<{ items: { id: string; data: T }[]; cursor?: string; hasMore: boolean }>;
   getVersioned(id: string): Promise<{ value: T; revision: string } | null>;
-  compareAndSet(id: string, expectedRevision: string | null, data: T): Promise<{ applied: boolean }>;
+  compareAndSet(id: string, expectedRevision: string | null, data: T): Promise<{ applied: true; revision: string } | { applied: false }>;
 }
 
 const reviews = (ctx: PluginContext) => (ctx.storage as unknown as { reviews: Collection<unknown> }).reviews;
@@ -68,6 +70,7 @@ export function review(value: unknown): Review | null {
   return {
     productId, productName, stars: row.stars as number, body, name, status: row.status as Status, createdAt, orderId,
     ...(replyBody && typeof reply?.at === "string" ? { reply: { body: replyBody, at: reply.at } } : {}),
+    ...(row.ratingPending === true ? { ratingPending: true } : {}),
   };
 }
 
@@ -207,14 +210,43 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
   });
 }
 
+async function finishBuyerRating(ctx: PluginContext, id: string, productId: string, value: Record<string, unknown>, revision: string) {
+  await refreshRating(ctx, productId);
+  const { ratingPending: _pending, ...settled } = value;
+  try {
+    // A newer moderation or reply revision should not be replaced by this cleanup.
+    await reviews(ctx).compareAndSet(id, revision, settled);
+  } catch {
+    // The rating is already correct. An interrupted cleanup must not refuse the submission.
+    ctx.log.warn("The saved review's rating was updated, but its recovery marker could not be cleared.");
+  }
+}
+
+/** A returning buyer still sees the saved review as done. Only an unfinished rating needs repair. */
+export async function hasSavedBuyerReview(ctx: PluginContext, id: string): Promise<boolean> {
+  const stored = await reviews(ctx).getVersioned(id);
+  const saved = stored ? review(stored.value) : null;
+  if (!stored || !saved) return false;
+  if (saved.ratingPending) {
+    try {
+      await finishBuyerRating(ctx, id, saved.productId, stored.value as Record<string, unknown>, stored.revision);
+    } catch {
+      ctx.log.warn("The saved review's rating could not yet be updated.");
+    }
+  }
+  return true;
+}
+
 /**
- * Keeps a buyer's new review, once: the write only lands when no review has this id yet.
- * Returns false when one is already there. A published review counts in the rating at once.
+ * Keeps a buyer's new review once. A published review is saved with a marker before recalculating
+ * the rating, so an interruption can be repaired without ever accepting a replacement review.
  */
 export async function addReview(ctx: PluginContext, id: string, next: Review): Promise<boolean> {
   if (!review(next)) throw new TypeError("not a review");
-  if (!(await reviews(ctx).compareAndSet(id, null, next)).applied) return false;
-  if (next.status === "published") await refreshRating(ctx, next.productId);
+  const value = next.status === "published" ? { ...next, ratingPending: true } : { ...next };
+  const created = await reviews(ctx).compareAndSet(id, null, value);
+  if (!created.applied) return false;
+  if (next.status === "published") await finishBuyerRating(ctx, id, next.productId, value, created.revision);
   return true;
 }
 
