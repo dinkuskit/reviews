@@ -23,28 +23,25 @@ export const REMIND_DAYS_DEFAULT = 7;
 export const REMIND_DAYS_MAX = 10;
 /** A link in a request or reminder email works this long after that email went out. */
 export const LINK_DAYS = 60;
-/** Emails sent in one hourly run; the rest go out the next hour. */
+/** Upper limit on hourly emails; the bridge-call budget can defer work earlier. */
 const RUN_MAX = 25;
 /**
  * Pages of stored rows one run reads while it looks for those emails. A stored TEST shipment is
  * not emailed. During the walk, retained TEST rows are recognized straight from the page items
  * without an extra read. After both walks finish, the run marks seen TEST rows skipped within a
- * shared storage-query budget so Workers Free's 50-query ceiling is never exceeded and every hour
- * commits cleanup progress without shifting a live cursor.
+ * shared bridge-call budget without shifting a live cursor.
  */
 const SCAN_PAGES = 8;
-/**
- * Storage-query ceiling for retained-TEST scanning and cleanup in one hourly run. Workers Free
- * allows 50 D1 queries per invocation (including the 6 KV reads/writes for settings and notices);
- * staying within 40 storage queries leaves headroom while draining a TEST backlog every hour.
- */
-const TEST_QUERY_CEILING = 40;
-/** Queries reserved for the reminder walk before `sendDue` fetches additional pages. */
+/** Find eligible rows behind retained TEST rows without spending a call per small page. */
+const SCAN_PAGE_SIZE = 50;
+/** EmDash's default Cloudflare bridge limit is 30 calls; reserve six for settings and notices. */
+const MAIL_WORK_BUDGET = 24;
+/** Calls reserved for the reminder walk before `sendDue` fetches additional pages. */
 const REMIND_QUERY_RESERVE = 12;
-/** Worst-case storage queries for one waiting order: read, stop check, claim, post-claim stop check, and rollback. */
-const ORDER_REQUEST_QUERIES = 6;
-/** Worst-case storage queries for one asked order: read, stop check, bulk review read, claim, post-claim stop check, and rollback. */
-const ORDER_REMINDER_QUERIES = 7;
+/** Read, two stop checks, claim, sender, a warning/notice and two rollback calls. */
+const ORDER_REQUEST_CALLS = 8;
+/** A reminder also reads the order's existing reviews in one call. */
+const ORDER_REMINDER_CALLS = 9;
 /** Storage queries needed to close a row (`getVersioned` + `compareAndSet`). */
 const CLOSE_ROW_QUERIES = 2;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
@@ -268,7 +265,7 @@ function interleave<T>(first: readonly T[], second: readonly T[]): T[] {
  */
 async function skipRetainedTests(ctx: PluginContext, ids: readonly string[], budget: QueryBudget): Promise<void> {
   for (const id of ids) {
-    if (budget.used + CLOSE_ROW_QUERIES > TEST_QUERY_CEILING) return;
+    if (budget.used + CLOSE_ROW_QUERIES > MAIL_WORK_BUDGET) return;
     budget.used += 1;
     const stored = await shipped(ctx).getVersioned(id);
     if (!stored || !retainedTest(stored.value) || stored.value.state === "skipped") continue;
@@ -283,7 +280,7 @@ type ExpiredQueue = { field: "shippedAt" | "askedAt"; before: number };
 async function closeExpiredMail(ctx: PluginContext, budget: QueryBudget, queues: readonly ExpiredQueue[]): Promise<void> {
   const found = [];
   for (const { field, before } of queues) {
-    const remaining = TEST_QUERY_CEILING - budget.used;
+    const remaining = MAIL_WORK_BUDGET - budget.used;
     if (remaining < 1 + CLOSE_ROW_QUERIES) break;
     const [state, closed] = field === "shippedAt" ? ["waiting", "missed"] : ["asked", "settled"];
     budget.used += 1;
@@ -296,7 +293,7 @@ async function closeExpiredMail(ctx: PluginContext, budget: QueryBudget, queues:
   // Give both expired queues a turn when there is enough budget to read and close in both.
   const [waiting = [], asked = []] = found;
   for (const item of interleave(waiting, asked)) {
-    if (budget.used + CLOSE_ROW_QUERIES > TEST_QUERY_CEILING) return;
+    if (budget.used + CLOSE_ROW_QUERIES > MAIL_WORK_BUDGET) return;
     budget.used += 1;
     const stored = await shipped(ctx).getVersioned(item.id);
     if (!stored) continue;
@@ -497,7 +494,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
     cursor => shipped(ctx).query({
       // Courier normalizes shippedAt to ISO, so this range keeps the same inclusive cutoff as Date.parse.
       where: { state: "waiting", shippedAt: { gte: new Date(expiresBefore).toISOString() } },
-      orderBy: { shippedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}),
+      orderBy: { shippedAt: "asc" }, limit: SCAN_PAGE_SIZE, ...(cursor ? { cursor } : {}),
     }),
     async (id, data) => {
       if (sent + failed + held >= RUN_MAX) return true;
@@ -510,7 +507,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       // Reserve the full worst-case query cost of this order, plus Page 0 of `remindDue` and at
       // least one deferred TEST skip when TEST rows were seen, so an order is never half-claimed.
       const reserve = 1 + (seen.length > 0 ? CLOSE_ROW_QUERIES : 0);
-      if (budget.used + ORDER_REQUEST_QUERIES + reserve > TEST_QUERY_CEILING) return true;
+      if (budget.used + ORDER_REQUEST_CALLS + reserve > MAIL_WORK_BUDGET) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
       if (stored && retainedTest(stored.value)) {
@@ -539,11 +536,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       // The email never went out, so the order is stopped and the claim is dropped.
       if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "stopped" }, budget))) return false;
       try {
+        budget.used += 1;
         await sender.send(requestEmail(ctx, id, order, secret));
         sent++;
       } catch (error) {
         if (unconfiguredSender(error)) {
           // The sandbox object is present, but nothing can deliver yet. Put the order back as it waited.
+          budget.used += 1;
           await ctx.kv.set(NO_SENDER, true);
           await putBack(ctx, id, order, budget);
           noSender = true;
@@ -552,11 +551,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         if (handoffUnclear(error)) {
           held++;
           // The sender may already have accepted it. The reason may hold the buyer's address, so it is not logged.
+          budget.used += 1;
           ctx.log.warn("A review request's handover ended without a refusal, so its links stay open and it is not sent again", { tries });
           return sent + failed + held >= RUN_MAX;
         }
         failed++;
         // The reason may hold the buyer's address, so it is not logged.
+        budget.used += 1;
         ctx.log.warn("A review request could not be handed to the store's email sender", { tries });
         const { askedAt: _at, key: _key, ...rest } = asked;
         budget.used += 1;
@@ -569,7 +570,7 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       return sent + failed + held >= RUN_MAX;
     },
     budget,
-    TEST_QUERY_CEILING - REMIND_QUERY_RESERVE,
+    MAIL_WORK_BUDGET - REMIND_QUERY_RESERVE,
   );
   if (noSender) {
     await skipRetainedTests(ctx, seen, budget);
@@ -610,7 +611,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
   await walkPages(
     cursor => shipped(ctx).query({
       where: { state: "asked", askedAt: { gte: new Date(expiresBefore).toISOString() } },
-      orderBy: { askedAt: "asc" }, limit: RUN_MAX, ...(cursor ? { cursor } : {}),
+      orderBy: { askedAt: "asc" }, limit: SCAN_PAGE_SIZE, ...(cursor ? { cursor } : {}),
     }),
     async (id, data) => {
       if (sent + failed + held >= room) return true;
@@ -623,7 +624,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       // Reserve the full worst-case query cost of this reminder, plus at least one deferred TEST
       // skip when TEST rows were seen, so an order is never half-claimed or stranded.
       const reserve = hasWaitingTests || seen.length > 0 ? CLOSE_ROW_QUERIES : 0;
-      if (budget.used + ORDER_REMINDER_QUERIES + reserve > TEST_QUERY_CEILING) return true;
+      if (budget.used + ORDER_REMINDER_CALLS + reserve > MAIL_WORK_BUDGET) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
       if (stored && retainedTest(stored.value)) {
@@ -659,10 +660,12 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       // order, sends nothing, and leaves the request email's review links open.
       if (!(await clearToSend(ctx, id, claim.revision, order, { ...order, state: "settled" }, budget))) return false;
       try {
+        budget.used += 1;
         await sender.send(reminderEmail(ctx, id, order, open, secret));
         sent++;
       } catch (error) {
         if (unconfiguredSender(error)) {
+          budget.used += 1;
           await ctx.kv.set(NO_SENDER, true);
           await putBack(ctx, id, order, budget);
           noSender = true;
@@ -670,10 +673,12 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
         }
         if (handoffUnclear(error)) {
           held++;
+          budget.used += 1;
           ctx.log.warn("A review reminder's handover ended without a refusal, so its links stay open and it is not sent again", { tries: remindTries });
           return sent + failed + held >= room;
         }
         failed++;
+        budget.used += 1;
         ctx.log.warn("A review reminder could not be handed to the store's email sender", { tries: remindTries });
         const { remindedAt: _at, remindKey: _key, ...rest } = reminded;
         budget.used += 1;
@@ -686,7 +691,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       return sent + failed + held >= room;
     },
     budget,
-    TEST_QUERY_CEILING - CLOSE_ROW_QUERIES,
+    MAIL_WORK_BUDGET - CLOSE_ROW_QUERIES,
   );
   return { sent, failed, noSender, seen, expiresBefore };
 }
