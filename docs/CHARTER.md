@@ -93,7 +93,9 @@ setting), two public read-only routes for the rating and the published
 reviews, the private courier inbox that takes in shipped orders and passes
 over a TEST shipment (`test: true`) without keeping it, the hourly
 review request email through the store's own email sender, and the two routes
-the store's `/review` page reads and posts to.
+the store's `/review` page reads and posts to. Returning to a saved review can
+finish an interrupted rating update, without changing the review or letting the
+buyer send another one.
 
 ## Not decided
 
