@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { courier, store } from "./store.mjs";
+import { bridgeMeter } from "./request-budget-fixture.mjs";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -18,17 +19,9 @@ async function deliver(ctx, items, next) {
 }
 
 async function run(ctx) {
-  const calls = { storage: 0, kv: 0 };
-  const meter = (target, kind) => Object.fromEntries(Object.entries(target).map(([key, value]) => [key, typeof value === "function" ? (...args) => {
-    calls[kind]++;
-    assert.ok(calls.storage + calls.kv <= 50, "fixture storage and KV allowance");
-    return value(...args);
-  } : value]));
-  await plugin.hooks.cron.handler({ name: "review-requests", scheduledAt: iso(Date.now()) }, {
-    ...ctx, kv: meter(ctx.kv, "kv"), storage: Object.fromEntries(Object.entries(ctx.storage).map(([key, value]) => [key, meter(value, "storage")])),
-  });
-  assert.ok(calls.storage <= 40, "scheduler storage allowance");
-  return calls;
+  const watched = bridgeMeter(ctx);
+  await plugin.hooks.cron.handler({ name: "review-requests", scheduledAt: iso(Date.now()) }, watched.ctx);
+  return { storage: watched.storage, total: watched.total };
 }
 
 const links = message => [...message.text.matchAll(/https:\/\/\S+/g)].map(([url]) => new URL(url)).filter(url => url.searchParams.has("p"));
@@ -81,7 +74,7 @@ test("expired review mail does not crowd out a first request or a reminder in th
   assert.deepEqual(links(ctx.sent[1]).map(url => url.searchParams.get("p")), ["tent"]);
   assert.equal((await plugin.routes.write.handler(form(outstanding), ctx)).state, "open");
   assert.equal((await plugin.routes.write.handler(form(links(ctx.sent[1])[0]), ctx)).state, "open");
-  for (let hour = 2; hour < 6; hour++) {
+  for (let hour = 2; hour < 8; hour++) {
     t.mock.timers.setTime(NOW + hour * HOUR);
     await run(ctx);
   }
