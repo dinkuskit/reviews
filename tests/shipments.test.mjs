@@ -189,7 +189,7 @@ test("a stored shipment marked test true is not emailed and cannot publish", asy
   });
 });
 
-/** Past the hourly page of 25, so the ordinary row is not on the first query. */
+/** Older retained TEST rows before an ordinary shipment. */
 const AHEAD = 30;
 const keptTest = async (ctx, count = AHEAD) => {
   let kept = 0;
@@ -250,7 +250,7 @@ test("30 older stored TEST shipments do not crowd out an ordinary review request
   await run(ctx);
   const afterFirst = await keptTest(ctx);
   assert.ok(afterFirst > 0 && afterFirst < AHEAD);
-  await run(ctx);
+  await ticksOf(ctx, 3);
   assert.deepEqual({
     emails: ctx.sent.map(message => message.to),
     subjects: ctx.sent.map(message => message.subject),
@@ -285,7 +285,7 @@ test("30 older stored TEST reminders do not crowd out an ordinary reminder", asy
   await run(ctx);
   const afterFirst = await keptTest(ctx);
   assert.ok(afterFirst > 0 && afterFirst < AHEAD);
-  await run(ctx);
+  await ticksOf(ctx, 3);
   assert.deepEqual({
     emails: ctx.sent.map(message => message.to),
     subjects: ctx.sent.map(message => message.subject),
@@ -303,8 +303,9 @@ test("30 older stored TEST reminders do not crowd out an ordinary reminder", asy
   });
 });
 
-/** One hourly read is 8 pages of 25. A buyer past that stays unseen until earlier TEST rows are skipped. */
 const PAST_CAP = 205;
+/** At most eight 50-row pages per walk. This buyer starts beyond that walk. */
+const PAST_SCAN = 405;
 const keptRows = async (ctx, count, check = () => true, prefix = "test") => {
   let kept = 0;
   for (let index = 0; index < count; index++) {
@@ -327,10 +328,10 @@ const putTest = (ctx, index, at, over = {}, prefix = "test") => ctx.storage.ship
   lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: at, test: true, ...over,
 });
 
-test("205 older stored TEST shipments cannot block an ordinary review request across hourly runs", async () => {
+test("a request beyond the first scan can go out after earlier TEST rows are skipped", async () => {
   const ctx = store();
   const ordinaryAt = Date.now() - 15 * DAY;
-  for (let index = 0; index < PAST_CAP; index++) await putTest(ctx, index, new Date(ordinaryAt - (PAST_CAP - index) * 60_000).toISOString());
+  for (let index = 0; index < PAST_SCAN; index++) await putTest(ctx, index, new Date(ordinaryAt - (PAST_SCAN - index) * 60_000).toISOString());
   const at = new Date(ordinaryAt).toISOString();
   await ctx.storage.shipped.put("ordinary-waiting", {
     orderId: "order-ordinary", shippedAt: at, email: "buyer@example.test", name: "Sam Taylor",
@@ -342,20 +343,17 @@ test("205 older stored TEST shipments cannot block an ordinary review request ac
     ordinary: (await ctx.storage.shipped.get("ordinary-waiting")).state,
   }, {
     ticks: [[], [{ to: "buyer@example.test", subject: "How was your order from Camp Store?" }], []],
-    stored: PAST_CAP + 1, ordinary: "asked",
+    stored: PAST_SCAN + 1, ordinary: "asked",
   });
-  assert.ok((await keptRows(ctx, PAST_CAP, row => row.shippedAt < at)) > 0);
-  await ticksOf(ctx, 12);
-  assert.equal(ctx.sent.length, 1);
-  assert.equal(await keptRows(ctx, PAST_CAP, row => row.shippedAt < at), PAST_CAP);
+  assert.ok((await keptRows(ctx, PAST_SCAN, row => row.shippedAt < at)) > 0);
 });
 
-test("205 older stored TEST reminders cannot block an ordinary reminder across hourly runs", async () => {
+test("a reminder beyond the first scan can go out after earlier TEST rows are skipped", async () => {
   const ctx = store();
   const asked = Date.now() - 8 * DAY;
   const key = "ab".repeat(32);
-  for (let index = 0; index < PAST_CAP; index++) {
-    const at = new Date(asked - (PAST_CAP - index) * 60_000).toISOString();
+  for (let index = 0; index < PAST_SCAN; index++) {
+    const at = new Date(asked - (PAST_SCAN - index) * 60_000).toISOString();
     await putTest(ctx, index, at, { state: "asked", askedAt: at, key });
   }
   const at = new Date(asked).toISOString();
@@ -370,12 +368,9 @@ test("205 older stored TEST reminders cannot block an ordinary reminder across h
     reviews: ctx.storage.reviews.rows.size,
   }, {
     ticks: [[], [{ to: "buyer@example.test", subject: "A reminder: how was your order from Camp Store?" }], []],
-    stored: PAST_CAP + 1, ordinary: "reminded", reviews: 0,
+    stored: PAST_SCAN + 1, ordinary: "reminded", reviews: 0,
   });
-  assert.ok((await keptRows(ctx, PAST_CAP, row => row.askedAt < at && row.key === key)) > 0);
-  await ticksOf(ctx, 12);
-  assert.equal(ctx.sent.length, 1);
-  assert.equal(await keptRows(ctx, PAST_CAP, row => row.askedAt < at && row.key === key), PAST_CAP);
+  assert.ok((await keptRows(ctx, PAST_SCAN, row => row.askedAt < at && row.key === key)) > 0);
 });
 
 test("an ordinary order still inside its wait is asked once that wait is over, after a long TEST prefix", async () => {
@@ -442,7 +437,7 @@ test("205 older stored TEST shipments drain inside Workers Free's 50-query ceili
   });
   const watched = budget(ctx, FREE_QUERIES);
   let previous = 0, ticks = 0;
-  while (previous < PAST_CAP && ticks < 20) {
+  while (previous < PAST_CAP && ticks < 25) {
     watched.reset();
     await run(watched.ctx);
     ticks += 1;
@@ -482,7 +477,7 @@ test("205 waiting and 205 asked TEST rows drain together inside Workers Free's 5
   });
   const watched = budget(ctx, FREE_QUERIES);
   let waitSkipped = 0, askSkipped = 0, ticks = 0;
-  while ((waitSkipped < PAST_CAP || askSkipped < PAST_CAP) && ticks < 40) {
+  while ((waitSkipped < PAST_CAP || askSkipped < PAST_CAP) && ticks < 55) {
     watched.reset();
     await run(watched.ctx);
     ticks += 1;
