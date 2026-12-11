@@ -199,6 +199,25 @@ test("one public reply, replaced by saving again and removed by saving empty", a
   assert.equal(await ctx.storage.ratings.count(), 0, "a reply never touches the rating");
 });
 
+test("a refused reply explains the problem beside the reply form", async () => {
+  const ctx = store();
+  const original = review({ reply: { body: "Thanks for your review.", at: "2026-11-01T00:00:00.000Z" } });
+  await ctx.storage.reviews.put("r1", original);
+  const drafts = [["x".repeat(2001), /Yours is 2001/], ["A draft\u0007", /characters that cannot be shown/]];
+  for (const [reply, reason] of drafts) {
+    const response = await submit(ctx, "reply:r1", { reply });
+    valid(response);
+    const form = response.blocks.findIndex(block => block.type === "form");
+    const error = response.blocks[form - 1];
+    assert.equal(error.type, "banner");
+    assert.equal(error.title, "Not saved");
+    assert.match(error.description, reason);
+    assert.equal(response.blocks[form].submit.action_id, "reply:r1");
+    assert.deepEqual(await ctx.storage.reviews.get("r1"), original);
+    assert.equal((await publicGet(ctx, "list", "mug")).reviews[0].reply.body, original.reply.body);
+  }
+});
+
 test("a review that is gone or just changed is said plainly", async () => {
   const ctx = store();
   for (const response of [await press(ctx, "open", "nope"), await press(ctx, "hide:nope"), await submit(ctx, "reply:nope", { reply: "hi" })]) {
@@ -210,7 +229,7 @@ test("a review that is gone or just changed is said plainly", async () => {
   ctx.storage.reviews.compareAndSet = async () => ({ applied: false });
   const lost = await press(ctx, "hide:r1");
   valid(lost);
-  assert.match(text(lost), /The review changed just now/);
+  assert.match(lost.blocks[1].description, /The review changed just now/, "moderation still reports the problem at the top of the review");
   ctx.storage.reviews.compareAndSet = racing;
   assert.equal((await ctx.storage.reviews.get("r1")).status, "published");
 });

@@ -83,9 +83,10 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
       const id = idOf(input.action_id), typed = typeof input.values.reply === "string" ? input.values.reply : "";
       const current = await readReview(ctx, id);
       if (!current) return list(ctx, "all", undefined, GONE);
-      if (typed.trim().length > REPLY_MAX) return reviewPage(id, current, undefined, `A reply can be up to ${REPLY_MAX} characters. Yours is ${typed.trim().length}.`);
+      const length = typed.trim().length;
+      if (length > REPLY_MAX) return reviewPage(id, current, undefined, { at: "reply", message: `A reply can be up to ${REPLY_MAX} characters. Yours is ${length}.` });
       const saved = await setReply(ctx, id, typed, new Date().toISOString());
-      if (!saved) return reviewPage(id, current, undefined, "The review changed while you were typing, or the reply holds characters that cannot be shown. Check it and save again.");
+      if (!saved) return reviewPage(id, current, undefined, { at: "reply", message: "The review changed while you were typing, or the reply holds characters that cannot be shown. Check it and save again." });
       return reviewPage(id, saved, { message: saved.reply ? "Reply saved. Shoppers see it under the review." : "Reply removed.", type: "success" });
     }
     return { blocks: [] };
@@ -118,7 +119,7 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
     const saved = await setStatus(ctx, id, change.status);
     if (saved) return reviewPage(id, saved, { message: change.done, type: "success" });
     const current = await readReview(ctx, id);
-    return current ? reviewPage(id, current, undefined, "The review changed just now. Check it and press again.") : list(ctx, "all", undefined, GONE);
+    return current ? reviewPage(id, current, undefined, { message: "The review changed just now. Check it and press again." }) : list(ctx, "all", undefined, GONE);
   }
   return { blocks: [] };
 }

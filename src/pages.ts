@@ -130,10 +130,13 @@ export function listPage(view: ListView, toast?: Toast): BlockResponse {
   return { blocks, ...(toast ? { toast } : {}) };
 }
 
+type ReviewFailure = { message: string; at?: "reply" };
+
 /** One review as the buyer wrote it, with the owner's three choices and the one public reply. */
-export function reviewPage(id: string, review: Review, toast?: Toast, failure?: string): BlockResponse {
+export function reviewPage(id: string, review: Review, toast?: Toast, failure?: ReviewFailure): BlockResponse {
   const blocks: Block[] = [header(`${starRow(review.stars)} ${review.productName || review.productId}`)];
-  if (failure) blocks.push({ type: "banner", variant: "error", title: "Not saved", description: failure });
+  const error: Block | undefined = failure && { type: "banner", variant: "error", title: "Not saved", description: failure.message };
+  if (error && !failure?.at) blocks.push(error);
   blocks.push({ type: "fields", fields: [
     { label: "Status", value: STATUS[review.status] },
     { label: "From", value: review.name },
@@ -150,6 +153,7 @@ export function reviewPage(id: string, review: Review, toast?: Toast, failure?: 
   actions.elements.push({ type: "button", label: "Update the product's rating", action_id: `refresh:${id}` });
   actions.elements.push({ type: "button", label: "Back to reviews", action_id: "list", value: "all" });
   blocks.push(actions, { type: "divider" });
+  if (error && failure?.at === "reply") blocks.push(error);
   blocks.push({ type: "form", block_id: `reply-${id}`,
     fields: [{ type: "text_input", action_id: "reply", label: "Your public reply", multiline: true,
       initial_value: review.reply?.body ?? "", placeholder: "Thank the buyer or answer their concern. Shoppers see this under the review." }],
