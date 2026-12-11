@@ -210,6 +210,14 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
   });
 }
 
+async function warnBuyerRating(ctx: PluginContext, message: string) {
+  try {
+    await ctx.log.warn(message);
+  } catch {
+    // Logging uses the same bridge as storage and may also be refused. The review is already saved.
+  }
+}
+
 async function finishBuyerRating(ctx: PluginContext, id: string, productId: string, value: Record<string, unknown>, revision: string) {
   await refreshRating(ctx, productId);
   const { ratingPending: _pending, ...settled } = value;
@@ -218,7 +226,7 @@ async function finishBuyerRating(ctx: PluginContext, id: string, productId: stri
     await reviews(ctx).compareAndSet(id, revision, settled);
   } catch {
     // The rating is already correct. An interrupted cleanup must not refuse the submission.
-    ctx.log.warn("The saved review's rating was updated, but its recovery marker could not be cleared.");
+    await warnBuyerRating(ctx, "The saved review's rating was updated, but its recovery marker could not be cleared.");
   }
 }
 
@@ -231,7 +239,7 @@ export async function hasSavedBuyerReview(ctx: PluginContext, id: string): Promi
     try {
       await finishBuyerRating(ctx, id, saved.productId, stored.value as Record<string, unknown>, stored.revision);
     } catch {
-      ctx.log.warn("The saved review's rating could not yet be updated.");
+      await warnBuyerRating(ctx, "The saved review's rating could not yet be updated.");
     }
   }
   return true;

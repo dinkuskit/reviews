@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
+import { BRIDGE_LIMIT, bridgeMeter } from "./request-budget-fixture.mjs";
 import { review, shopper, staff, store } from "./store.mjs";
 
 const rating = (value, count) => ({ value, count, scale_min: 1, scale_max: 5 });
@@ -9,11 +10,13 @@ const read = async (ctx, path, productId = "mug") => JSON.parse((await plugin.ro
 const done = { ok: true, state: "done" };
 const already = { ok: true, result: "done" };
 
-async function fixture() {
+async function fixture(priorCount = 1) {
   const ctx = store();
   const shippedAt = new Date(Date.now() - 15 * 86_400_000).toISOString();
-  await ctx.storage.reviews.put("earlier", review({ stars: 5 }));
-  await ctx.storage.ratings.put("mug", { value: 5, count: 1, turn: 1 });
+  for (let index = 0; index < priorCount; index++) {
+    await ctx.storage.reviews.put(`earlier-${index}`, review({ stars: 5 }));
+  }
+  await ctx.storage.ratings.put("mug", { value: 5, count: priorCount, turn: 1 });
   await ctx.storage.reviews.put("sibling", review({ productId: "tent", stars: 4 }));
   await ctx.storage.ratings.put("tent", { value: 4, count: 1, turn: 1 });
   await ctx.storage.shipped.put("order-1", {
@@ -78,6 +81,57 @@ test("a refusal when clearing the recovery marker does not reject a review whose
   assert.deepEqual(await post(ctx, "write", link), done);
   assert.deepEqual(await read(ctx, "list"), before);
   assert.equal((await ctx.storage.reviews.get(before.reviews[0].id)).ratingPending, undefined);
+});
+
+async function buyerTurn(t, ctx, route, input, expected, refused) {
+  const meter = bridgeMeter(ctx);
+  let actual, error;
+  try { actual = await post(meter.ctx, route, input); } catch (failure) { error = failure; }
+  const declined = meter.calls.slice(BRIDGE_LIMIT);
+  t.diagnostic(JSON.stringify({ route, actual, error: error?.message, attemptedCalls: meter.total, declined }));
+  assert.deepEqual(declined, refused);
+  assert.ifError(error);
+  assert.deepEqual(actual, expected);
+  return meter.calls;
+}
+
+test("reopening or resending a saved review still says done when rating repair and its warning run out of calls", async t => {
+  // 27 rating pages: the refresh reaches the call limit just before saving the rating.
+  const { ctx, link, input } = await fixture(2600);
+  const commitRating = ctx.storage.ratings.compareAndSet;
+  ctx.storage.ratings.compareAndSet = async () => { throw new Error("Rating write refused"); };
+  await assert.rejects(post(ctx, "send", input), /Rating write refused/u);
+  ctx.storage.ratings.compareAndSet = commitRating;
+  const [buyer] = (await read(ctx, "list")).reviews;
+  const original = await ctx.storage.reviews.getVersioned(buyer.id);
+  assert.equal(original.value.ratingPending, true);
+  const before = await ctx.storage.ratings.getVersioned("mug");
+  const refused = ["storage.ratings.compareAndSet", "log.warn"];
+  await buyerTurn(t, ctx, "write", link, done, refused);
+  await buyerTurn(t, ctx, "send", changed(input), already, refused);
+  assert.deepEqual(await ctx.storage.reviews.getVersioned(buyer.id), original);
+  assert.deepEqual(await ctx.storage.ratings.getVersioned("mug"), before);
+  assert.equal(ctx.storage.reviews.rows.size, 2602); // Includes the sibling product.
+});
+
+test("a fresh submission says sent when the rating is saved but no calls remain to clear the marker or warn", async t => {
+  // 24 pages let the initial publish save the rating on call 30, but not clear the marker.
+  const { ctx, link, input } = await fixture(2300);
+  await buyerTurn(t, ctx, "send", input, { ok: true, result: "sent" }, ["storage.reviews.compareAndSet", "log.warn"]);
+  const visible = await read(ctx, "list");
+  assert.deepEqual(visible.rating, rating(5, 2301));
+  const [buyer] = visible.reviews;
+  assert.equal(buyer.stars, 3);
+  assert.equal(buyer.body, input.body);
+  assert.equal((await ctx.storage.reviews.get(buyer.id)).ratingPending, true);
+
+  // Reopening starts a new turn with room for the cleanup, and subsequent replays are read-only.
+  await buyerTurn(t, ctx, "write", link, done, []);
+  assert.equal((await ctx.storage.reviews.get(buyer.id)).ratingPending, undefined);
+  const settled = await ctx.storage.ratings.getVersioned("mug");
+  assert.deepEqual(await buyerTurn(t, ctx, "send", changed(input), already, []), ["storage.shipped.get", "storage.reviews.getVersioned"]);
+  assert.deepEqual(await ctx.storage.ratings.getVersioned("mug"), settled);
+  assert.deepEqual(await read(ctx, "list"), visible);
 });
 
 test("a review hidden after a failed rating write stays hidden when the buyer returns", async () => {
