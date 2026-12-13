@@ -1099,7 +1099,7 @@ test("a request secret kept after an unclear handover is refused for another ord
   assert.deepEqual(await get(ctx, links(sam)[0]), CLOSED);
   assert.deepEqual(same(), expired);
   assert.equal((await post(ctx, fieldsOf(links(kim)[0], { stars: "5" }))).result, "sent");
-  assert.equal(writes.reviews, 1);
+  assert.equal(writes.reviews, 2); // One review created, then its rating recovery marker cleared.
   assert.equal(ctx.storage.reviews.rows.size, 1);
   assert.equal(writes.stops, 0);
   assert.equal((await press(ctx, stopOf(sam))).result, "stopped");
@@ -1147,7 +1147,7 @@ test("a reminder secret kept after an unclear handover is refused for another or
   assert.deepEqual(await get(ctx, links(reminderA)[0]), CLOSED);
   assert.deepEqual(same(), expired);
   assert.equal((await post(ctx, fieldsOf(links(reminderB)[0], { stars: "5" }))).result, "sent");
-  assert.equal(writes.reviews, 1);
+  assert.equal(writes.reviews, 2); // One review created, then its rating recovery marker cleared.
   assert.equal(ctx.storage.reviews.rows.size, 1);
   assert.equal(writes.stops, 0);
 });
