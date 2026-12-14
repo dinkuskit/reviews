@@ -1153,8 +1153,9 @@ test("a reminder secret kept after an unclear handover is refused for another or
 });
 
 test("the built plugin keeps version 0.1.0 rows working and retries a refusal that quotes the recipient", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const manifest = JSON.parse(readFileSync(new URL("../dist/manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, pkg.version);
   assert.equal(manifest.id, "dinkus-reviews");
   const ctx = store();
   const secret = "ab".repeat(32);
