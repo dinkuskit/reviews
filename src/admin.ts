@@ -3,7 +3,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { courierState } from "./inbox.js";
 import { FILTERS, listPage, reviewPage, type Filter, type Toast } from "./pages.js";
 import { ensureRequestsTask, requestState, saveRequestSettings, DAYS_MAX, REMIND_DAYS_MAX } from "./requests.js";
-import { approveFirst, countReviews, listReviews, readReview, refreshRating, setApproveFirst, setReply, setStatus, REPLY_MAX, type Status } from "./reviews.js";
+import { approveFirst, countReviews, listReviews, readReview, refreshRating, setApproveFirst, setReply, setStatus, ReviewCursorError, REPLY_MAX, type Status } from "./reviews.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Reviews. */
 const EDITOR = 40;
@@ -32,11 +32,16 @@ const cursorOf = (value: unknown) => {
 };
 
 async function list(ctx: PluginContext, filter: Filter, cursor?: string, toast?: Toast): Promise<BlockResponse> {
+  const listed = listReviews(ctx, filter === "all" ? {} : { status: filter }, cursor).catch(error => {
+    if (!(error instanceof ReviewCursorError) || !cursor) throw error;
+    return null;
+  });
   const [page, published, pending, hidden, spam, hold, courier, requests] = await Promise.all([
-    listReviews(ctx, filter === "all" ? {} : { status: filter }, cursor),
+    listed,
     countReviews(ctx, "published"), countReviews(ctx, "pending"), countReviews(ctx, "hidden"), countReviews(ctx, "spam"),
     approveFirst(ctx), courierState(ctx), requestState(ctx),
   ]);
+  if (!page) return list(ctx, filter, undefined, { message: "That page of reviews is not valid.", type: "error" });
   return listPage({ filter, items: page.items, next: page.cursor, olderPage: Boolean(cursor), counts: { published, pending, hidden, spam }, approveFirst: hold, courier, requests }, toast);
 }
 
