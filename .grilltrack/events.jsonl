@@ -33,3 +33,5 @@
 {"action": "decision_locked", "at": "2026-11-22T21:41:37+00:00", "data": {"decision_id": "reviews-request-reminder-20261122"}, "event_id": "dab2a193-2321-4909-be4e-d079c117c30b"}
 {"action": "decision_proposed", "at": "2026-11-22T23:59:03+00:00", "data": {"decision_id": "reviews-email-stop-link-20261122"}, "event_id": "071af063-b606-439c-bea0-5a2143123c0e"}
 {"action": "decision_locked", "at": "2026-11-22T23:59:03+00:00", "data": {"decision_id": "reviews-email-stop-link-20261122"}, "event_id": "1079f512-820d-4619-9cfe-cfa9bbb93161"}
+{"action": "decision_reopened", "at": "2026-12-22T05:35:10+00:00", "data": {"affected": [], "decision_id": "reviews-shipped-order-inbox-20261122", "reason": "EmDash sandbox limits plugin invocations to 30 bridge calls; a 50-item shipped-order batch requires 52 calls and fails before advancing its bookmark."}, "event_id": "bf10a2bd-f1d3-4799-b495-1e169b027ade"}
+{"action": "decision_locked", "at": "2026-12-22T05:35:10+00:00", "data": {"decision_id": "reviews-shipped-order-inbox-20261122"}, "event_id": "6252e4ae-2329-4e43-abd1-c19261966170"}
