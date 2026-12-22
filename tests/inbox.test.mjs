@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
+import { bridgeMeter } from "./request-budget-fixture.mjs";
 import { courier, staff, store } from "./store.mjs";
 
 const door = plugin.routes["courier/inbox"];
@@ -36,11 +37,30 @@ test("the inbox is private, for the courier alone", async () => {
   }
 });
 
-test("wants names shipped orders from Commerce, from the bookmark, 50 at a time", async () => {
+test("wants names shipped orders from Commerce, from the bookmark, 25 at a time", async () => {
   const ctx = store();
-  assert.deepEqual(await call(ctx, { op: "wants" }), { courier: 1, wants: [{ from: "dinkus-commerce", topic: "order.shipped", after: null, limit: 50 }] });
+  assert.deepEqual(await call(ctx, { op: "wants" }), { courier: 1, wants: [{ from: "dinkus-commerce", topic: "order.shipped", after: null, limit: 25 }] });
   assert.deepEqual(await deliver(ctx, [shipped()], null, "41"), { courier: 1, saved: 1, moved: true });
   assert.deepEqual((await call(ctx, { op: "wants" })).wants[0].after, "41");
+});
+
+test("a 60-order backlog drains in batches of at most 25, each inside the sandbox's 30 calls", async () => {
+  const ctx = store();
+  const backlog = Array.from({ length: 60 }, () => shipped());
+  const batches = [];
+  // The store's courier: ask what is wanted, take that many from the sender, hand them over; each call is one invocation.
+  for (let turn = 0; turn < 10; turn++) {
+    const asked = bridgeMeter(ctx);
+    const { wants: [{ after, limit }] } = await call(asked.ctx, { op: "wants" });
+    const start = Number(after ?? 0), items = backlog.slice(start, start + limit);
+    if (items.length === 0) break;
+    const handoff = bridgeMeter(ctx);
+    assert.deepEqual(await deliver(handoff.ctx, items, after, String(start + items.length)), { courier: 1, saved: items.length, moved: true });
+    batches.push({ items: items.length, calls: handoff.total });
+  }
+  assert.deepEqual(batches, [{ items: 25, calls: 27 }, { items: 25, calls: 27 }, { items: 10, calls: 12 }]);
+  assert.deepEqual([...ctx.storage.shipped.rows.keys()], backlog.map(item => item.id));
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.shipped"), "60");
 });
 
 test("a shipped order is kept once, with only what the request needs", async () => {
