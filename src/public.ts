@@ -1,5 +1,5 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
-import { listReviews, readRating } from "./reviews.js";
+import { listReviews, readRating, ReviewCursorError } from "./reviews.js";
 import type { Rating } from "./rating.js";
 
 /**
@@ -50,7 +50,10 @@ export async function publicReviews(route: SandboxedRouteContext, ctx: PluginCon
   Promise<{ productId: string; rating: Rating | null; reviews: PublicReview[]; cursor?: string }> {
   const productId = product(route.request.url);
   const [page, rating] = await Promise.all([
-    listReviews(ctx, { productId, status: "published" }, query(route.request.url, "cursor", 2000)),
+    listReviews(ctx, { productId, status: "published" }, query(route.request.url, "cursor", 2000)).catch(error => {
+      if (error instanceof ReviewCursorError) throw new PublicInputError("Invalid cursor");
+      throw error;
+    }),
     readRating(ctx, productId),
   ]);
   return {

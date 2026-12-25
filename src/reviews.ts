@@ -97,7 +97,13 @@ export interface Listed { id: string; review: Review }
 /** Reviews newest first, a page at a time, for one product and/or status. */
 export async function listReviews(ctx: PluginContext, where: { productId?: string; status?: Status }, cursor?: string, limit = PAGE):
   Promise<{ items: Listed[]; cursor?: string }> {
-  const page = await reviews(ctx).query({ where, orderBy: { createdAt: "desc" }, limit, ...(cursor ? { cursor } : {}) });
+  let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
+  try {
+    page = await reviews(ctx).query({ where, orderBy: { createdAt: "desc" }, limit, ...(cursor ? { cursor } : {}) });
+  } catch (error) {
+    if (cursorRejected(error)) throw new ReviewCursorError();
+    throw error;
+  }
   const items: Listed[] = [];
   for (const { id, data } of page.items) {
     const found = review(data);
@@ -133,6 +139,19 @@ export async function readRating(ctx: PluginContext, productId: string): Promise
 
 /** How often a refresh starts again when another one finished first. Each retry means another refresh landed. */
 const REFRESH_TRIES = 8;
+const RATING_NOT_SAVED = "The product's rating could not be brought up to date; try again.";
+
+/** The page token could not be read. The public routes answer 400; the owner's page shows the newest reviews. */
+export class ReviewCursorError extends Error {
+  constructor() {
+    super("That page of reviews is not valid.");
+    this.name = "ReviewCursorError";
+  }
+}
+
+function cursorRejected(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("Invalid pagination cursor");
+}
 
 /**
  * Works a product's rating out again from every published review of it and keeps the answer,
@@ -147,19 +166,33 @@ export async function refreshRating(ctx: PluginContext, productId: string): Prom
     const before = await ratings(ctx).getVersioned(productId);
     const published: number[] = [];
     let cursor: string | undefined;
+    const seen = new Set<string>();
     do {
-      const page = await reviews(ctx).query({ where: { productId, status: "published" }, limit: 100, ...(cursor ? { cursor } : {}) });
+      // A cursor that comes back, or a further page with no cursor, is not the end of the list.
+      // Saving here would store a partial average, and following the same cursor never finishes.
+      if (cursor) {
+        if (seen.has(cursor)) throw new Error(RATING_NOT_SAVED);
+        seen.add(cursor);
+      }
+      let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
+      try {
+        page = await reviews(ctx).query({ where: { productId, status: "published" }, limit: 100, ...(cursor ? { cursor } : {}) });
+      } catch (error) {
+        if (cursorRejected(error)) throw new Error(RATING_NOT_SAVED);
+        throw error;
+      }
       for (const { data } of page.items) {
         const found = review(data);
         if (found) published.push(found.stars);
       }
+      if (page.hasMore && !page.cursor) throw new Error(RATING_NOT_SAVED);
       cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);
     const rating = aggregate(published);
     const next: Kept = { value: rating?.value ?? 0, count: rating?.count ?? 0, turn: (kept(before?.value)?.turn ?? 0) + 1 };
     if ((await ratings(ctx).compareAndSet(productId, before?.revision ?? null, next)).applied) return rating;
   }
-  throw new Error("The product's rating could not be brought up to date; try again.");
+  throw new Error(RATING_NOT_SAVED);
 }
 
 /**
