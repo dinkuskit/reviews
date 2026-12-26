@@ -50,11 +50,21 @@ async function open(ctx: PluginContext, link: Link): Promise<Opened | null> {
   return { order, line, reviewId: await reviewIdOf(order.orderId, line.productId) };
 }
 
+/** Keep the suggested name inside the field limit without cutting a character in half. */
+function clipName(value: string): string {
+  if (value.length <= NAME_MAX) return value;
+  let end = NAME_MAX;
+  const cut = value.charCodeAt(end - 1);
+  if (cut >= 0xd800 && cut <= 0xdbff) end -= 1;
+  return value.slice(0, end);
+}
+
 /** "Sam T." from "Sam Taylor": the name shown unless the buyer changes it. */
 export function shownName(name: string): string {
   const [first = "", ...rest] = name.trim().split(/\s+/);
   const last = rest.at(-1);
-  return (last ? `${first} ${[...last][0]!.toUpperCase()}.` : first).slice(0, NAME_MAX) || ANONYMOUS;
+  const initial = last ? [...last][0] : undefined;
+  return clipName(initial ? `${first} ${initial.toUpperCase()}.` : first) || ANONYMOUS;
 }
 
 /** Why nothing was opened or kept. CLOSED: the link opens nothing, for whatever reason. The rest: the form says why. */
