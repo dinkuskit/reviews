@@ -17,8 +17,12 @@ class PluginRouteError extends Error {
 export const COURIER = 1;
 export const SENDER = "dinkus-commerce";
 export const TOPIC = "order.shipped";
-/** Shipped orders taken in one handoff: the courier's default. */
-const BATCH = 50;
+/**
+ * Shipped orders taken in one handoff. Each order is one storage call and the bookmark takes two more, so 25
+ * stays inside the 30 bridge calls EmDash's Cloudflare sandbox allows one invocation. The courier's default
+ * of 50 would not: that handoff fails part way, the bookmark never moves, and the same page is asked for again.
+ */
+const BATCH = 25;
 const MAX_ITEMS = 100;
 const LAST_VISIT = "courier:last-visit";
 const BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(TOPIC)}`;
