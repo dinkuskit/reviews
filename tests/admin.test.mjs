@@ -44,7 +44,7 @@ test("an empty store says plainly how reviews arrive", async () => {
     const response = await admin(staff({ type: "page_load" }, role), store());
     valid(response);
     assert.match(text(response), /No reviews yet/);
-    assert.match(text(response), /A buyer is asked by email after their order ships/);
+    assert.match(text(response), /link in a review request email/);
     assert.match(text(response), /Hold every new review until I approve it/);
   }
 });
