@@ -92,7 +92,10 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
       if (length > REPLY_MAX) return reviewPage(id, current, undefined, { at: "reply", message: `A reply can be up to ${REPLY_MAX} characters. Yours is ${length}.` });
       const saved = await setReply(ctx, id, typed, new Date().toISOString());
       if (!saved) return reviewPage(id, current, undefined, { at: "reply", message: "The review changed while you were typing, or the reply holds characters that cannot be shown. Check it and save again." });
-      return reviewPage(id, saved, { message: saved.reply ? "Reply saved. Shoppers see it under the review." : "Reply removed.", type: "success" });
+      const message = !saved.reply ? "Reply removed."
+        : saved.status === "published" ? "Reply saved. Shoppers see it under the review."
+        : "Reply saved. Shoppers won't see it unless you publish the review.";
+      return reviewPage(id, saved, { message, type: "success" });
     }
     return { blocks: [] };
   }

@@ -156,7 +156,9 @@ export function reviewPage(id: string, review: Review, toast?: Toast, failure?: 
   if (error && failure?.at === "reply") blocks.push(error);
   blocks.push({ type: "form", block_id: `reply-${id}`,
     fields: [{ type: "text_input", action_id: "reply", label: "Your public reply", multiline: true,
-      initial_value: review.reply?.body ?? "", placeholder: "Thank the buyer or answer their concern. Shoppers see this under the review." }],
+      initial_value: review.reply?.body ?? "", placeholder: review.status === "published"
+        ? "Thank the buyer or answer their concern. Shoppers see this under the review."
+        : "Shoppers see your reply only while the review is published." }],
     submit: { label: review.reply ? "Save reply" : "Reply", action_id: `reply:${id}` } });
   blocks.push(context(review.reply
     ? `Replied ${day(review.reply.at)}. Save empty text to take the reply away. Up to ${REPLY_MAX} characters.`
