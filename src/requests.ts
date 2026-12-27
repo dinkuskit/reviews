@@ -421,6 +421,9 @@ function handoffUnclear(error: unknown, depth = 0): boolean {
   const words = senderWords(message);
   // The bridge envelope is not the refusal. The sender's error is, with addresses taken out.
   if (words === null || words.length === 0 || words === "Internal error" || textUnclear(words)) return true;
+  // EmDash's SMTP sender can lose the final reply after the server kept the email. Match the
+  // whole error (including the Workerd prefix), not a refusal quoting the same words.
+  if (words === "SMTP connection closed unexpectedly" || words === "SmtpDeliveryError: SMTP connection closed unexpectedly") return true;
   // A refusal wrapped around an unclear cause is still unclear: the inner outcome may have been accepted.
   if (cause !== undefined && handoffUnclear(cause, depth + 1)) return true;
   return false;
