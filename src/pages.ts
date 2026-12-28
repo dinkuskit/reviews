@@ -38,9 +38,8 @@ const minute = (at: string) => new Date(at).toLocaleString("en-US", { dateStyle:
 function courierBlock({ state, lastVisit, waiting }: CourierState): Block {
   const orders = waiting === 1 ? "1 shipped order is" : `${waiting} shipped orders are`;
   if (state === "missing") {
-    // No action is offered: the store's courier is not released yet, so there is nothing an owner can install.
-    return { type: "banner", variant: "default", title: "Shipped orders do not reach Reviews yet",
-      description: "Reviews will hear that an order shipped through your store's courier, which is not part of this version. There is nothing for you to do. No buyer is asked for a review yet." };
+    return { type: "banner", variant: "default", title: "Waiting for the courier to reach Reviews",
+      description: "It checks for shipped orders about once a minute. Still waiting? Check your store's timer." };
   }
   if (state === "late") {
     return { type: "banner", variant: "alert", title: "Your store's courier is late",
@@ -70,7 +69,7 @@ function requestBlocks({ on, days, remind, remindDays, noSender, noAddress, aske
   // A count only: no addresses, and nothing here turns emails back on for a buyer who stopped them.
   const quiet = stopped > 0 ? ` ${count(stopped, "buyer has", "buyers have")} stopped review emails and will not be asked again.` : "";
   blocks.push(context(on
-    ? `Review requests are on. Each buyer gets an email ${count(days, "day", "days")} after their order ships, with a link for each item that works for ${LINK_DAYS} days.${again} ${sent}${lost}${quiet}`
+    ? `Review requests are on. The wait after shipping is ${count(days, "day", "days")}. The link for each item works for ${LINK_DAYS} days.${again} ${sent}${lost}${quiet}`
     : `Review requests are off. No buyer is emailed. ${sent}${lost}${quiet}`));
   return blocks;
 }
@@ -82,7 +81,7 @@ export function listPage(view: ListView, toast?: Toast): BlockResponse {
   const blocks: Block[] = [header("Reviews")];
   if (total === 0) {
     blocks.push({ type: "banner", variant: "default", title: "No reviews yet",
-      description: "Reviews appear here when your buyers write them. A buyer is asked by email after their order ships." });
+      description: "Buyers write reviews using the link in a review request email." });
   } else {
     blocks.push({ type: "stats", items: [
       { label: "Published", value: counts.published },
@@ -156,7 +155,9 @@ export function reviewPage(id: string, review: Review, toast?: Toast, failure?: 
   if (error && failure?.at === "reply") blocks.push(error);
   blocks.push({ type: "form", block_id: `reply-${id}`,
     fields: [{ type: "text_input", action_id: "reply", label: "Your public reply", multiline: true,
-      initial_value: review.reply?.body ?? "", placeholder: "Thank the buyer or answer their concern. Shoppers see this under the review." }],
+      initial_value: review.reply?.body ?? "", placeholder: review.status === "published"
+        ? "Thank the buyer or answer their concern. Shoppers see this under the review."
+        : "Shoppers see your reply only while the review is published." }],
     submit: { label: review.reply ? "Save reply" : "Reply", action_id: `reply:${id}` } });
   blocks.push(context(review.reply
     ? `Replied ${day(review.reply.at)}. Save empty text to take the reply away. Up to ${REPLY_MAX} characters.`

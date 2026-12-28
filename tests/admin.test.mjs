@@ -44,7 +44,7 @@ test("an empty store says plainly how reviews arrive", async () => {
     const response = await admin(staff({ type: "page_load" }, role), store());
     valid(response);
     assert.match(text(response), /No reviews yet/);
-    assert.match(text(response), /A buyer is asked by email after their order ships/);
+    assert.match(text(response), /link in a review request email/);
     assert.match(text(response), /Hold every new review until I approve it/);
   }
 });
@@ -197,6 +197,28 @@ test("one public reply, replaced by saving again and removed by saving empty", a
   assert.match(removed.toast.message, /Reply removed/);
   assert.equal("reply" in await ctx.storage.reviews.get("r1"), false);
   assert.equal(await ctx.storage.ratings.count(), 0, "a reply never touches the rating");
+});
+
+test("reply feedback agrees with the public list before and after publication", async () => {
+  for (const status of ["pending", "hidden", "spam"]) {
+    const ctx = store();
+    await ctx.storage.reviews.put("r1", review({ status }));
+    const opened = await press(ctx, "open", "r1");
+    const field = opened.blocks.find(block => block.type === "form").fields[0];
+    assert.match(field.placeholder, /only while the review is published/);
+
+    const saved = await submit(ctx, "reply:r1", { reply: "Thanks for the feedback." });
+    valid(saved);
+    assert.equal(saved.toast.message, "Reply saved. Shoppers won't see it unless you publish the review.");
+    assert.equal((await ctx.storage.reviews.get("r1")).status, status);
+    assert.deepEqual((await publicGet(ctx, "list", "mug")).reviews, []);
+
+    await press(ctx, "publish:r1");
+    assert.equal((await publicGet(ctx, "list", "mug")).reviews[0].reply.body, "Thanks for the feedback.");
+    const updated = await submit(ctx, "reply:r1", { reply: "Thanks again." });
+    assert.equal(updated.toast.message, "Reply saved. Shoppers see it under the review.");
+    assert.equal((await publicGet(ctx, "list", "mug")).reviews[0].reply.body, "Thanks again.");
+  }
 });
 
 test("a refused reply explains the problem beside the reply form", async () => {

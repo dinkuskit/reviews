@@ -96,11 +96,14 @@ test("the owner sets the wait and can turn requests off", async () => {
     assert.match((await save(ctx, { requestsOn: true, requestDays: days })).toast.message, /^Not saved\. The wait before asking is a whole number of days from 1 to 90\./);
   }
   await save(ctx, { requestsOn: false, requestDays: 3 });
-  assert.match(await page(ctx), /Review requests are off\. No buyer is emailed\./);
+  const off = await page(ctx);
+  assert.match(off, /No reviews yet/);
+  assert.match(off, /Review requests are off\. No buyer is emailed\./);
+  assert.doesNotMatch(off, /A buyer is asked by email|Each buyer gets an email/);
   await run(ctx);
   assert.equal(ctx.sent.length, 0);
   await save(ctx, { requestsOn: true, requestDays: 3 });
-  assert.match(await page(ctx), /Each buyer gets an email 3 days after their order ships/);
+  assert.match(await page(ctx), /Review requests are on\. The wait after shipping is 3 days/);
   await run(ctx);
   assert.equal(ctx.sent.length, 1);
   assert.match(await page(ctx), /1 buyer has been asked so far\./);
