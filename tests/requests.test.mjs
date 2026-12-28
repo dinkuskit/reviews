@@ -849,6 +849,9 @@ test("an abort or an unexplained handover keeps the links and does not send a se
     bridge("Hook timeout after 5000ms for timeout@example.test"),
     Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "read" }),
     bridge("Internal error"),
+    new Error("SMTP connection closed unexpectedly"),
+    new Error("SmtpDeliveryError: SMTP connection closed unexpectedly"),
+    bridge("SMTP connection closed unexpectedly"),
     new Error("Bridge call email/send failed: <html>"),
     "unexplained",
   ];
@@ -884,6 +887,26 @@ test("an abort or an unexplained handover keeps the links and does not send a se
   await run(ctx);
   assert.equal(ctx.sent.length, 1);
   assert.equal((await press(ctx, stopOf(accepted[0]))).result, "stopped");
+});
+
+test("a reminder accepted before SMTP disconnects keeps its review and stop links across a restart", async () => {
+  const ctx = store();
+  await put(ctx, "a", order(24));
+  await run(ctx);
+  await age(ctx, "a", 8);
+  const accepted = [];
+  ctx.email = { async send(message) {
+    accepted.push(message);
+    throw bridge("SMTP connection closed unexpectedly");
+  } };
+  await run(ctx);
+  assert.equal(accepted.length, 1);
+  const next = await revive(ctx);
+  await run(next);
+  assert.equal(next.sent.length, 0);
+  assert.equal((await get(next, links(accepted[0])[0])).state, "open");
+  assert.equal((await press(next, stopOf(accepted[0]))).result, "stopped");
+  assert.equal((await ask(next, stopOf(ctx.sent[0]))).state, "stopped");
 });
 
 test("a sender that refuses a handover is tried again, and the email that lands keeps its links", async () => {
@@ -969,8 +992,8 @@ const storedSnapshot = (ctx, writes) => ({
   reviews: writes.reviews, stops: writes.stops, reviewRows: ctx.storage.reviews.rows.size, stopRows: ctx.storage.stops.rows.size,
 });
 
-test("a refusal that quotes the recipient is tried again", async () => {
-  for (const words of ["mailbox refused timeout@example.test", "rejected: aborted@example.test"]) {
+test("a refusal that quotes the recipient or a connection error is tried again", async () => {
+  for (const words of ["mailbox refused timeout@example.test", "rejected: aborted@example.test", "451 SMTP connection closed unexpectedly"]) {
     const ctx = store();
     await put(ctx, "a", order(20));
     let calls = 0;
