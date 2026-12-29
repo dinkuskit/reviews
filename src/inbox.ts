@@ -25,7 +25,8 @@ export const REFUNDED_TOPIC = "order.refunded";
  * never moves, and the same page is asked for again.
  */
 const BATCH = 25;
-const MAX_ITEMS = 100;
+/** Hard ceiling on items accepted per delivery: 1 bookmark read + 28 item CAS writes + 1 bookmark CAS = 30 calls max. */
+const MAX_ITEMS = 28;
 const LAST_VISIT = "courier:last-visit";
 const BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(TOPIC)}`;
 const REFUNDED_BOOKMARK = `courier:after:${encodeURIComponent(SENDER)}:${encodeURIComponent(REFUNDED_TOPIC)}`;
@@ -161,7 +162,14 @@ export async function courierInbox(route: SandboxedRouteContext, ctx: PluginCont
   const { from, topic, items } = input;
   const bookmark = typeof topic === "string" && Object.hasOwn(BOOKMARKS, topic) ? BOOKMARKS[topic] : undefined;
   if (from !== SENDER || !bookmark) throw new PluginRouteError("UNWANTED_TOPIC", "Reviews only takes shipped and refunded orders from Commerce.", 400);
-  if (!Array.isArray(items) || items.length > MAX_ITEMS) throw new PluginRouteError("BAD_COURIER_REQUEST", "A delivery needs at most 100 items.", 400);
+  if (
+    !Array.isArray(items) ||
+    items.length > MAX_ITEMS ||
+    (input.after !== undefined && input.after !== null && typeof input.after !== "string") ||
+    (input.next !== undefined && input.next !== null && typeof input.next !== "string")
+  ) {
+    throw new PluginRouteError("BAD_COURIER_REQUEST", `A delivery needs at most ${MAX_ITEMS} items.`, 400);
+  }
   const after = typeof input.after === "string" ? input.after : null, next = typeof input.next === "string" ? input.next : null;
   const before = await ctx.kv.getVersioned<unknown>(bookmark);
   const now = new Date().toISOString();

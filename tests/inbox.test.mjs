@@ -1,9 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
-import { bridgeMeter } from "./request-budget-fixture.mjs";
-import { courier, staff, store } from "./store.mjs";
+import { bridgeMeter, courier, plugin, staff, store } from "./store.mjs";
 
 const door = plugin.routes["courier/inbox"];
 const call = (ctx, input) => door.handler(courier(input), ctx);
@@ -150,4 +148,64 @@ test("the Reviews page says plainly whether the courier is coming by", async () 
   assert.doesNotMatch(visiting, /Waiting for the courier|is late|@example\.test|Sam Taylor/);
   await ctx.kv.set("courier:last-visit", new Date(Date.now() - 6 * 60_000).toISOString());
   assert.match(await page(ctx), /Your store's courier is late/);
+});
+
+test("inbox enforces 28-item contended boundary+1 and validates envelopes before reading or advancing the bookmark", async () => {
+  const ctx = store();
+  const existing = shipped();
+  await deliver(ctx, [existing], null, "1");
+
+  // 28 contended (already-stored) items stay <= 30 bridge calls (1 + 28 + 1) and advance the bookmark once all finish.
+  const dupes = Array.from({ length: 28 }, () => ({ ...existing, data: { ...existing.data, name: "Changed" } }));
+  const contendedMeter = bridgeMeter(ctx);
+  assert.deepEqual(await deliver(contendedMeter.ctx, dupes, "1", "29"), { courier: 1, saved: 0, moved: true });
+  assert.equal(contendedMeter.total, 30);
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.shipped"), "29");
+
+  // Boundary+1 (29 items) is refused before reading/writing bookmark or storage.
+  const over = Array.from({ length: 29 }, () => shipped());
+  const overMeter = bridgeMeter(ctx);
+  await refused(deliver(overMeter.ctx, over, "29", "58"), "BAD_COURIER_REQUEST", 400);
+  assert.equal(overMeter.total, 0);
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.shipped"), "29");
+  assert.equal(await ctx.storage.shipped.count(), 1);
+
+  // Refunded boundary+1 (29 items) is likewise refused with 0 bridge calls.
+  const refundMeter = bridgeMeter(ctx);
+  const refunds29 = Array.from({ length: 29 }, (_, i) => ({
+    id: `ref-${i}`,
+    at: "2026-11-22T15:01:09Z",
+    data: { orderId: `ref-${i}`, refundedAt: "2026-11-22T15:01:09Z", refunded: { minor: "100" } },
+  }));
+  await refused(
+    call(refundMeter.ctx, { op: "deliver", from: "dinkus-commerce", topic: "order.refunded", items: refunds29, after: null, next: "29" }),
+    "BAD_COURIER_REQUEST",
+    400,
+  );
+  assert.equal(refundMeter.total, 0);
+
+  // Malformed `after` or `next` envelope fields fail before reading the bookmark.
+  for (const badEnvelope of [{ after: 123, next: "30" }, { after: "29", next: { bad: true } }]) {
+    const badMeter = bridgeMeter(ctx);
+    await refused(
+      call(badMeter.ctx, { op: "deliver", from: "dinkus-commerce", topic: "order.shipped", items: [shipped()], ...badEnvelope }),
+      "BAD_COURIER_REQUEST",
+      400,
+    );
+    assert.equal(badMeter.total, 0);
+  }
+
+  // A mid-batch storage failure leaves the bookmark unadvanced at "29".
+  const failItem1 = shipped();
+  const failItem2 = shipped();
+  const origCas = ctx.storage.shipped.compareAndSet;
+  let writes = 0;
+  ctx.storage.shipped.compareAndSet = async (id, expected, data) => {
+    writes += 1;
+    if (writes === 2) throw new Error("transient storage failure");
+    return origCas(id, expected, data);
+  };
+  await assert.rejects(deliver(ctx, [failItem1, failItem2], "29", "31"), /transient storage failure/);
+  ctx.storage.shipped.compareAndSet = origCas;
+  assert.equal(await ctx.kv.get("courier:after:dinkus-commerce:order.shipped"), "29");
 });

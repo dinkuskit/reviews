@@ -125,6 +125,6 @@ export async function sendReview(route: SandboxedRouteContext, ctx: PluginContex
   const saved = await addReview(ctx, opened.reviewId, {
     productId: opened.line.productId, productName: opened.line.productName, stars, body, name: name || ANONYMOUS,
     status: hold ? "pending" : "published", createdAt: new Date().toISOString(), orderId: opened.order.orderId,
-  });
+  }, { used: 5, limit: 27 });
   return { ok: true as const, result: saved ? (hold ? "held" as const : "sent" as const) : "done" as const };
 }

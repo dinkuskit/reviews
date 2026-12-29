@@ -1,8 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
-import { bridgeMeter } from "./request-budget-fixture.mjs";
-import { courier, review, shopper, staff, store } from "./store.mjs";
+import { bridgeMeter, courier, plugin, review, shopper, staff, store } from "./store.mjs";
 
 const DAY = 86_400_000;
 const SHIPPED_BOOKMARK = "courier:after:dinkus-commerce:order.shipped";

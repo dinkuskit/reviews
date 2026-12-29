@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
-import { review, shopper, staff, store } from "./store.mjs";
+import { plugin, review, shopper, staff, store } from "./store.mjs";
 
 const admin = plugin.routes.admin.handler;
 const text = response => JSON.stringify(response);

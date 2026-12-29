@@ -36,16 +36,18 @@ async function list(ctx: PluginContext, filter: Filter, cursor?: string, toast?:
     if (!(error instanceof ReviewCursorError) || !cursor) throw error;
     return null;
   });
-  const [page, published, pending, hidden, spam, hold, courier, requests] = await Promise.all([
+  const courierPromise = courierState(ctx);
+  const [firstPage, published, pending, hidden, spam, hold, courier, requests] = await Promise.all([
     listed,
     countReviews(ctx, "published"), countReviews(ctx, "pending"), countReviews(ctx, "hidden"), countReviews(ctx, "spam"),
-    approveFirst(ctx), courierState(ctx), requestState(ctx),
+    approveFirst(ctx), courierPromise, requestState(ctx, courierPromise.then(state => state.waiting)),
   ]);
-  if (!page) return list(ctx, filter, undefined, { message: "That page of reviews is not valid.", type: "error" });
-  return listPage({ filter, items: page.items, next: page.cursor, olderPage: Boolean(cursor), counts: { published, pending, hidden, spam }, approveFirst: hold, courier, requests }, toast);
+  const page = firstPage ?? await listReviews(ctx, filter === "all" ? {} : { status: filter });
+  const notice = firstPage ? toast : { message: "That page of reviews is not valid.", type: "error" as const };
+  return listPage({ filter, items: page.items, next: page.cursor, olderPage: Boolean(firstPage && cursor), counts: { published, pending, hidden, spam }, approveFirst: hold, courier, requests }, notice);
 }
 
-const GONE: Toast = { message: "That review is no longer here.", type: "error" };
+const GONE = { message: "That review is no longer here.", type: "error" } as const satisfies Toast;
 const VERBS: Record<string, { status: Exclude<Status, "pending">; done: string }> = {
   publish: { status: "published", done: "Published. It counts in the product's rating." },
   hide: { status: "hidden", done: "Hidden. It no longer counts in the product's rating." },
@@ -112,13 +114,15 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
   // After a reload the review may already be hidden, so Hide is not offered; this finishes the job.
   if (verb === "refresh") {
     const id = idOf(input.action_id);
+    const budget = { used: 1, limit: 27 };
     const current = await readReview(ctx, id);
     if (!current) return list(ctx, "all", undefined, GONE);
-    await refreshRating(ctx, current.productId);
+    await refreshRating(ctx, current.productId, budget);
+    budget.used += 1;
     const saved = await readReview(ctx, id);
-    return saved
-      ? reviewPage(id, saved, { message: "The product's rating now counts only published reviews.", type: "success" })
-      : list(ctx, "all", undefined, GONE);
+    if (saved) return reviewPage(id, saved, { message: "The product's rating now counts only published reviews.", type: "success" });
+    if (budget.used + 19 <= 30) return list(ctx, "all", undefined, GONE);
+    return { blocks: [{ type: "banner", variant: "error", title: "Reviews", description: GONE.message }], toast: GONE };
   }
   // Own entries only: "constructor" or "toString" must never pass as a verb.
   const change = verb && Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;

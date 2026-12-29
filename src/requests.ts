@@ -722,10 +722,10 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
 export interface RequestState { on: boolean; days: number; remind: boolean; remindDays: number; noSender: boolean; noAddress: boolean; waiting: number; asked: number; reminded: number; failed: number; stopped: number }
 
 /** What the owner's page says about review requests. */
-export async function requestState(ctx: PluginContext): Promise<RequestState> {
+export async function requestState(ctx: PluginContext, waitingCount?: number | Promise<number>): Promise<RequestState> {
   const [on, days, remind, remindDays, noSender, noAddress, waiting, asked, reminded, settled, failed, stoppedBuyers] = await Promise.all([
     requestsOn(ctx), requestDays(ctx), remindersOn(ctx), reminderDays(ctx), ctx.kv.get<unknown>(NO_SENDER), ctx.kv.get<unknown>(NO_ADDRESS),
-    shipped(ctx).count({ state: "waiting" }), shipped(ctx).count({ state: "asked" }), shipped(ctx).count({ state: "reminded" }),
+    waitingCount ?? shipped(ctx).count({ state: "waiting" }), shipped(ctx).count({ state: "asked" }), shipped(ctx).count({ state: "reminded" }),
     shipped(ctx).count({ state: "settled" }), shipped(ctx).count({ state: "failed" }), stops(ctx).count(),
   ]);
   // Every buyer whose request went out was asked, whatever happened with the reminder.

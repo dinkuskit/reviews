@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
-import { review, shopper, staff, store } from "./store.mjs";
+import { bridgeMeter, plugin, review, shopper, staff, store } from "./store.mjs";
 
 const admin = plugin.routes.admin.handler;
 const press = (ctx, action_id, value) => admin(staff({ type: "block_action", action_id, value }), ctx);
@@ -109,4 +108,51 @@ test("a suggested name is cut on a character boundary and can still be submitted
   assert.doesNotMatch(opened.name, /[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/u);
   assert.equal((await send(ctx, { ...fieldsOf(link), stars: "5", name: opened.name })).result, "sent");
   assert.equal([...ctx.storage.reviews.rows.values()][0].data.name, "a".repeat(59));
+});
+
+test("admin page load, save settings, invalid cursor, and contended multi-page rating refreshes stay within 27 bridge calls", async () => {
+  const ctx = store();
+  for (let n = 1; n <= 101; n++) await ctx.storage.reviews.put(`r${n}`, review({ stars: 5, status: "published", orderId: `o-${n}` }));
+
+  const loadMeter = bridgeMeter(ctx);
+  await admin(staff({ type: "page_load" }), loadMeter.ctx);
+  assert.ok(loadMeter.total <= 22, `page_load used ${loadMeter.total} calls`);
+
+  const saveMeter = bridgeMeter(ctx);
+  await admin(staff({
+    type: "form_submit",
+    action_id: "save_settings",
+    values: { approveFirst: false, requestsOn: true, requestDays: 14, remindersOn: true, reminderDays: 7 },
+  }), saveMeter.ctx);
+  assert.ok(saveMeter.total <= 25, `save_settings used ${saveMeter.total} calls`);
+
+  const query = ctx.storage.reviews.query;
+  ctx.storage.reviews.query = async options => {
+    if (options?.cursor === "stale") throw new Error("Invalid pagination cursor: stale");
+    return query(options);
+  };
+  const invalidCursorMeter = bridgeMeter(ctx);
+  const recovered = await press(invalidCursorMeter.ctx, "more:published", { cursor: "stale" });
+  assert.equal(recovered.toast.message, "That page of reviews is not valid.");
+  assert.ok(invalidCursorMeter.total <= 21, `invalid cursor used ${invalidCursorMeter.total} calls`);
+  ctx.storage.reviews.query = query;
+
+  // Contended rating CAS across 101 published reviews (2 pages) must stay <= 27 calls for both refresh and send.
+  const origRatingCas = ctx.storage.ratings.compareAndSet;
+  ctx.storage.ratings.compareAndSet = async () => ({ applied: false });
+  const refreshMeter = bridgeMeter(ctx);
+  await assert.rejects(press(refreshMeter.ctx, "refresh:r1"), /could not be brought up to date/);
+  assert.ok(refreshMeter.total <= 27, `contended multi-page refresh used ${refreshMeter.total} calls`);
+
+  const shippedAt = new Date(Date.now() - 15 * 86_400_000).toISOString();
+  await ctx.storage.shipped.put("order-send", {
+    orderId: "order-send", shippedAt, email: "buyer@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(ctx);
+  const [link] = links(ctx.sent[0]);
+  const sendMeter = bridgeMeter(ctx);
+  await assert.rejects(send(sendMeter.ctx, { ...fieldsOf(link), stars: "5", name: "Sam T." }), /could not be brought up to date/);
+  assert.ok(sendMeter.total <= 27, `contended multi-page send used ${sendMeter.total} calls`);
+  ctx.storage.ratings.compareAndSet = origRatingCas;
 });
