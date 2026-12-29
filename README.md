@@ -1,7 +1,12 @@
 # DinkusKit Reviews
 
 Invite buyers to rate what they ordered and show published reviews on product
-pages. Each rating includes the average stars and the number of reviews behind it.
+pages alongside the average star rating and review count.
+
+**Before connecting shipments**, check the schedule in **Reviews**.
+By default, eligible buyers receive an email 14 days after shipment and
+one reminder seven days later for products they haven’t reviewed.
+You can turn off either message. Commerce TEST orders never trigger requests.
 
 ## Connect a store
 
@@ -11,15 +16,13 @@ shipped orders, [Courier](https://github.com/dinkuskit/courier) to deliver
 those events and an email sender in **Settings → Email**.
 
 Install **DinkusKit Reviews** (`dinkus-reviews`) from the EmDash Registry.
-Open **Reviews** to check whether Courier has visited and choose when to
-ask buyers for feedback. A first visit confirms the connection. A request
-also needs an eligible shipment. Commerce TEST orders never trigger requests.
+Open **Reviews** to see whether Courier has visited. A visit confirms the
+connection. Delivery to a buyer also requires an eligible shipment.
 
 ## What buyers see
 
-By default, Reviews waits 14 days after shipment, then emails the buyer a
-link for each product. It sends one reminder seven days later for products
-they haven’t reviewed. Buyers can stop these emails from either message.
+Buyers get a link for each product. They can stop these emails from either
+message.
 
 Editors and administrators can require approval, hide spam and reply.
 A reply appears with its published review. The buyer’s words and stars
@@ -27,7 +30,7 @@ stay intact. Public pages never show the order number or email address.
 
 ## Develop
 
-Use the Node version in [`.nvmrc`](.nvmrc). The tests build and check the
+Use the Node version in [`.nvmrc`](https://github.com/dinkuskit/reviews/blob/main/.nvmrc). The tests build and check the
 sandboxed Registry package.
 
 ```sh
@@ -36,8 +39,8 @@ npm run typecheck
 npm test
 ```
 
-- [Installation](docs/registry-listing/installation.md) and [storefront routes](docs/integration.md#the-review-form)
-- [Delivery and reminders](docs/integration.md#sending-requests) and [moderation](docs/integration.md#moderation)
-- [Charter](docs/CHARTER.md), [rating research](docs/research/product-ratings.md) and [release process](docs/integration.md#release)
+- [Installation](https://github.com/dinkuskit/reviews/blob/main/docs/registry-listing/installation.md) and [storefront routes](https://github.com/dinkuskit/reviews/blob/main/docs/integration.md#the-review-form)
+- [Delivery and reminders](https://github.com/dinkuskit/reviews/blob/main/docs/integration.md#sending-requests) and [moderation](https://github.com/dinkuskit/reviews/blob/main/docs/integration.md#moderation)
+- [Charter](https://github.com/dinkuskit/reviews/blob/main/docs/CHARTER.md), [rating research](https://github.com/dinkuskit/reviews/blob/main/docs/research/product-ratings.md) and [release process](https://github.com/dinkuskit/reviews/blob/main/docs/integration.md#release)
 
 [DinkusKit](https://github.com/dinkuskit) · MIT
