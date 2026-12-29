@@ -46,15 +46,17 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
     const [link] = reviewLinks(ctx.sent[i]);
     const res = await send(meter.ctx, fieldsOf(link, { stars: stars[i], name: `Buyer ${i + 1}` }));
     assert.deepEqual(res, { ok: true, result: "sent" });
-    assert.equal(meter.total, 7);
-    assert.equal(meter.calls.filter(c => c === "storage.reviews.query").length, 0);
+    // First submission bootstraps the missing (`null`) ratings row via recount (1 query, 8 calls total);
+    // every subsequent submission updates the initialized row incrementally in O(1) (0 queries, 7 calls).
+    assert.equal(meter.total, i === 0 ? 8 : 7);
+    assert.equal(meter.calls.filter(c => c === "storage.reviews.query").length, i === 0 ? 1 : 0);
     assert.equal(meter.calls.filter(c => c === "storage.ratings.getVersioned").length, 1);
     assert.equal(meter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 1);
     const kept = await ctx.storage.ratings.get("mug");
     assert.deepEqual(kept.counts, expectedCounts[i]);
   }
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
-    value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 3, epoch: 0,
+    value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 3, epoch: 1,
   });
 
   // Hide the 2-star review: 4 bridge calls total, 0 review queries.
@@ -64,7 +66,7 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
   assert.equal(hideMeter.total, 4);
   assert.equal(hideMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
-    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 0,
+    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 1,
   });
 
   // Transition between two non-published statuses (hidden -> spam) makes 0 rating calls.
@@ -73,7 +75,7 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
   assert.equal(spamMeter.total, 2);
   assert.equal(spamMeter.calls.filter(c => c.startsWith("storage.ratings.")).length, 0);
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
-    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 0,
+    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 1,
   });
 
   // Re-publish the 2-star review incrementally in 4 calls.
@@ -81,7 +83,7 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
   assert.equal((await press(pubMeter.ctx, `publish:${twoId}`)).toast.type, "success");
   assert.equal(pubMeter.total, 4);
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
-    value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 5, epoch: 0,
+    value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 5, epoch: 1,
   });
 });
 
@@ -422,10 +424,11 @@ test("epoch prevents 2,600-review concurrent overflow and 0-review ABA double-ap
     value: 5, count: 2600, sum: 13000, counts: [0, 0, 0, 0, 2600], turn: 3, epoch: 0,
   });
 
-  // 3B: On 0 reviews, concurrent publish interleaved with hide (underflow full recount) + re-publish
-  // must detect epoch bump and never double-apply to count: 2.
+  // 3B: On an initialized 0-review row, concurrent publish interleaved with hide (underflow full recount)
+  // + re-publish must detect epoch bump and never double-apply to count: 2.
   const aba = store();
   await aba.storage.reviews.put("five", review({ stars: 5, status: "pending", orderId: "aba-5" }));
+  await aba.storage.ratings.put("mug", { value: 0, count: 0, sum: 0, counts: [0, 0, 0, 0, 0], turn: 1, epoch: 0 });
   const abaCas = aba.storage.ratings.compareAndSet;
   let abaStep = 0;
   aba.storage.ratings.compareAndSet = async (id, expected, data) => {
@@ -442,7 +445,7 @@ test("epoch prevents 2,600-review concurrent overflow and 0-review ABA double-ap
   assert.equal(abaStep, 1);
   assert.ok(abaMeter.total <= BRIDGE_LIMIT);
   assert.deepEqual(await aba.storage.ratings.get("mug"), {
-    value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 3, epoch: 2,
+    value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 4, epoch: 2,
   });
 });
 
@@ -530,9 +533,11 @@ test("pre-commit recount boundary prevents double-counting after reviews.compare
     value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 2, epoch: 2,
   });
 
-  // Case D: Concurrent addReview + addReview (pure incremental deltas, both starting from null, epoch: 0)
-  // still converge to count: 2 in O(1) with zero review queries.
+  // Case D: Concurrent addReview + addReview on an initialized row (pure incremental deltas, epoch: 0)
+  // still converge in O(1) with zero review queries.
   const pairCtx = store();
+  await pairCtx.storage.reviews.put("seed-3", review({ productId: "mug", stars: 3, status: "published", orderId: "seed-3" }));
+  await pairCtx.storage.ratings.put("mug", { value: 3, count: 1, sum: 3, counts: [0, 0, 1, 0, 0], turn: 1, epoch: 0 });
   for (let i = 1; i <= 2; i++) {
     await pairCtx.storage.shipped.put(`order-p${i}`, {
       orderId: `order-p${i}`, shippedAt, email: `p${i}@example.test`, name: "Sam Taylor",
@@ -563,8 +568,78 @@ test("pre-commit recount boundary prevents double-counting after reviews.compare
   assert.ok(firstMeter.total <= 10, `first concurrent send used ${firstMeter.total} calls`);
   assert.equal(secondMeter.total, 7);
   assert.deepEqual(await pairCtx.storage.ratings.get("mug"), {
-    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 2, epoch: 0,
+    value: 4, count: 3, sum: 12, counts: [0, 0, 1, 1, 1], turn: 3, epoch: 0,
   });
+
+  // Case E: Missing ratings row (`null`) after Buyer 1's rating CAS failed does NOT drop Buyer 1's
+  // committed 1★ review when Buyer 2 submits 5★ before cron runs.
+  const orphanCtx = store();
+  for (let i = 1; i <= 2; i++) {
+    await orphanCtx.storage.shipped.put(`order-o${i}`, {
+      orderId: `order-o${i}`, shippedAt, email: `o${i}@example.test`, name: "Sam Taylor",
+      lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+    });
+  }
+  await run(orphanCtx);
+  const [orphanLink1] = reviewLinks(orphanCtx.sent[0]);
+  const [orphanLink2] = reviewLinks(orphanCtx.sent[1]);
+  const origOrphanCas = orphanCtx.storage.ratings.compareAndSet;
+  orphanCtx.storage.ratings.compareAndSet = async () => ({ applied: false });
+  const buyer1Meter = bridgeMeter(orphanCtx);
+  await assert.rejects(
+    send(buyer1Meter.ctx, fieldsOf(orphanLink1, { stars: "1", name: "Buyer 1" })),
+    /could not be brought up to date/,
+  );
+  orphanCtx.storage.ratings.compareAndSet = origOrphanCas;
+  assert.ok(buyer1Meter.total <= BRIDGE_LIMIT, `failed Buyer 1 send used ${buyer1Meter.total} calls`);
+  assert.equal(await orphanCtx.storage.ratings.get("mug"), null);
+  assert.equal(orphanCtx.storage.reviews.rows.size, 1);
+
+  const buyer2Meter = bridgeMeter(orphanCtx);
+  assert.deepEqual(
+    await send(buyer2Meter.ctx, fieldsOf(orphanLink2, { stars: "5", name: "Buyer 2" })),
+    { ok: true, result: "sent" },
+  );
+  assert.equal(buyer2Meter.total, 8);
+  assert.equal(buyer2Meter.calls.filter(c => c === "storage.reviews.query").length, 1);
+  assert.equal(buyer2Meter.calls.filter(c => c === "storage.ratings.getVersioned").length, 1);
+  assert.equal(buyer2Meter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 1);
+  const orphanKept = await orphanCtx.storage.ratings.get("mug");
+  assert.equal(Object.getPrototypeOf(orphanKept), Object.prototype);
+  assert.deepEqual(orphanKept, {
+    value: 3, count: 2, sum: 6, counts: [1, 0, 0, 0, 1], turn: 1, epoch: 1,
+  });
+  assert.deepEqual(await publicRating(orphanCtx, "mug"), {
+    productId: "mug",
+    rating: { value: 3, scale_min: 1, scale_max: 5, count: 2 },
+  });
+});
+
+test("2,101-review legacy submission overflows cleanly and preserves DIRTY_RESERVE to mark dirty within 30 calls", async () => {
+  const ctx = store();
+  for (let n = 1; n <= 2100; n++) {
+    await ctx.storage.reviews.put(`r${n}`, review({ productId: "mug", stars: n <= 1100 ? 4 : 5, status: "published", orderId: `o-${n}` }));
+  }
+  const legacyRow = { value: 4.5, count: 2100, turn: 1 };
+  await ctx.storage.ratings.put("mug", legacyRow);
+
+  const shippedAt = new Date(Date.now() - 15 * DAY).toISOString();
+  await ctx.storage.shipped.put("order-2101", {
+    orderId: "order-2101", shippedAt, email: "buyer2101@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(ctx);
+  const [link2101] = reviewLinks(ctx.sent[0]);
+
+  const overflowMeter = bridgeMeter(ctx);
+  await assert.rejects(
+    send(overflowMeter.ctx, fieldsOf(link2101, { stars: "1", name: "Sam T." })),
+    /could not be brought up to date/,
+  );
+  assert.ok(overflowMeter.total <= BRIDGE_LIMIT, `2,101-review legacy overflow used ${overflowMeter.total} calls`);
+  assert.equal(overflowMeter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 0);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), legacyRow);
+  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["mug"]);
 });
 
 test("dirty queue heals failed rating write ahead of sequential sweep within 30 calls", async () => {

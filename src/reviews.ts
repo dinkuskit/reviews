@@ -187,16 +187,16 @@ function ratingRecord(counts: StarCounts, turn: number, epoch: number): { rating
   };
 }
 
-type VersionedRating = { value: unknown; revision: string } | null;
+export type VersionedRating = { value: unknown; revision: string } | null;
 
 /**
  * Incrementally updates a product's rating row (`getVersioned` + `compareAndSet`, 2 bridge calls)
  * when a review transitions into or out of `published`. Callers pass `initial` read before the
  * review write commits so `baseEpoch` captures any full-scan recount (`refreshRating` /
  * `reconcileRatings`) that ran after the pre-commit boundary while reusing that snapshot on
- * attempt 0 (0 extra calls on the happy path). Falls back to `refreshRating` when the stored row
- * is missing on a decrement, corrupt, a pre-upgrade legacy row lacking exact `counts`, underflows
- * a star bucket, or sees an incremented `epoch`.
+ * attempt 0 (0 extra calls on the happy path). Falls back to `refreshRating` (reusing the already
+ * read `current` snapshot on attempt 0) when the stored row is missing, corrupt, a pre-upgrade
+ * legacy row lacking exact `counts`, underflows a star bucket, or sees an incremented `epoch`.
  */
 async function applyRatingDelta(
   ctx: PluginContext,
@@ -219,27 +219,18 @@ async function applyRatingDelta(
     }
     const current = before;
     before = undefined;
-    if (!current) {
-      if (delta < 0 || baseEpoch !== undefined) return refreshRating(ctx, productId, budget);
-      baseEpoch = 0;
-      const counts = emptyStarCounts();
-      counts[starValue - 1] = 1;
-      const { rating, next } = ratingRecord(counts, 1, 0);
-      budget.used += 1;
-      if ((await ratings(ctx).compareAndSet(productId, null, next)).applied) return rating;
-      continue;
-    }
+    if (!current) return refreshRating(ctx, productId, budget, current);
     const parsed = kept(current.value);
-    if (!parsed || !parsed.counts) return refreshRating(ctx, productId, budget);
+    if (!parsed || !parsed.counts) return refreshRating(ctx, productId, budget, current);
     const currentEpoch = parsed.epoch ?? 0;
     if (baseEpoch === undefined) {
       baseEpoch = currentEpoch;
     } else if (currentEpoch > baseEpoch) {
-      return refreshRating(ctx, productId, budget);
+      return refreshRating(ctx, productId, budget, current);
     }
     const counts: StarCounts = [...parsed.counts];
     const updated = counts[starValue - 1]! + delta;
-    if (updated < 0) return refreshRating(ctx, productId, budget);
+    if (updated < 0) return refreshRating(ctx, productId, budget, current);
     counts[starValue - 1] = updated;
     const { rating, next } = ratingRecord(counts, parsed.turn + 1, currentEpoch);
     budget.used += 1;
@@ -255,13 +246,28 @@ async function applyRatingDelta(
  * Two owners can moderate the same product at once. The kept answer's revision is read before the
  * reviews are, and the write only lands on that revision; a refresh that read the reviews before
  * another one's change loses the write and starts again, so an older answer never replaces a newer one.
+ * Callers that already read `ratings.getVersioned(productId)` may pass `initial` to reuse that
+ * snapshot on attempt 0 without a second read.
  */
-export async function refreshRating(ctx: PluginContext, productId: string, budget: RatingBudget = { used: 0, limit: 30 }): Promise<Rating | null> {
+export async function refreshRating(
+  ctx: PluginContext,
+  productId: string,
+  budget: RatingBudget = { used: 0, limit: 30 },
+  initial?: VersionedRating,
+): Promise<Rating | null> {
   let pages = 1;
+  let prefetched = initial;
   for (let attempt = 0; attempt < REFRESH_TRIES; attempt++) {
-    if (budget.used + 2 + pages > budget.limit) break;
-    budget.used += 1;
-    const before = await ratings(ctx).getVersioned(productId);
+    const readCost = prefetched === undefined ? 1 : 0;
+    if (budget.used + readCost + 1 + pages > budget.limit) break;
+    let before: VersionedRating;
+    if (prefetched !== undefined) {
+      before = prefetched;
+      prefetched = undefined;
+    } else {
+      budget.used += 1;
+      before = await ratings(ctx).getVersioned(productId);
+    }
     const counts = emptyStarCounts();
     let cursor: string | undefined;
     const seen = new Set<string>();
