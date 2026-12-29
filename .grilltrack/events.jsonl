@@ -35,3 +35,5 @@
 {"action": "decision_locked", "at": "2026-11-22T23:59:03+00:00", "data": {"decision_id": "reviews-email-stop-link-20261122"}, "event_id": "1079f512-820d-4619-9cfe-cfa9bbb93161"}
 {"action": "decision_reopened", "at": "2026-12-22T05:35:10+00:00", "data": {"affected": [], "decision_id": "reviews-shipped-order-inbox-20261122", "reason": "EmDash sandbox limits plugin invocations to 30 bridge calls; a 50-item shipped-order batch requires 52 calls and fails before advancing its bookmark."}, "event_id": "bf10a2bd-f1d3-4799-b495-1e169b027ade"}
 {"action": "decision_locked", "at": "2026-12-22T05:35:10+00:00", "data": {"decision_id": "reviews-shipped-order-inbox-20261122"}, "event_id": "6252e4ae-2329-4e43-abd1-c19261966170"}
+{"action": "decision_proposed", "at": "2026-12-29T04:17:23+00:00", "data": {"decision_id": "reviews-order-refunded-policy-20261228"}, "event_id": "dec07ff3-3715-49d1-a9d1-60f03a1fb291"}
+{"action": "decision_locked", "at": "2026-12-29T04:17:23+00:00", "data": {"decision_id": "reviews-order-refunded-policy-20261228"}, "event_id": "ff85a5c0-e6e8-4d3e-a3c4-e9c75b3dce60"}
