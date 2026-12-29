@@ -128,43 +128,98 @@ test("incremental CAS retries on conflict within 30 calls and fails cleanly afte
   });
 });
 
-test("pre-upgrade legacy Kept rows remain readable, update in O(1), and upgrade via cron", async () => {
+test("pre-upgrade legacy Kept rows remain readable, bootstrap exact counts on delta without drift, and upgrade via cron", async () => {
   const ctx = store();
-  // Legacy rows without `counts`, `sum`, or `turn` (and one with UCP fields).
-  await ctx.storage.reviews.put("m1", review({ productId: "mug", stars: 4, status: "published" }));
-  await ctx.storage.reviews.put("m2", review({ productId: "mug", stars: 5, status: "published" }));
-  await ctx.storage.reviews.put("m3", review({ productId: "mug", stars: 1, status: "pending" }));
-  await ctx.storage.ratings.put("mug", { value: 4.5, count: 2 });
+  // Exact counterexample: 11x4★ + 9x5★ = 89/20 -> rounded 4.5 stored without `counts`/`sum`/`epoch`.
+  for (let i = 1; i <= 11; i++) {
+    await ctx.storage.reviews.put(`four-${i}`, review({ productId: "mug", stars: 4, status: "published", orderId: `f-${i}` }));
+  }
+  for (let i = 1; i <= 9; i++) {
+    await ctx.storage.reviews.put(`five-${i}`, review({ productId: "mug", stars: 5, status: "published", orderId: `v-${i}` }));
+  }
+  await ctx.storage.ratings.put("mug", { value: 4.5, count: 20, turn: 1 });
+
+  // Also seed a legacy row wrapped in `{ rating, turn }` and an unmutated UCP-shaped legacy row.
+  for (let i = 1; i <= 11; i++) {
+    await ctx.storage.reviews.put(`w-four-${i}`, review({ productId: "kettle", stars: 4, status: "published", orderId: `wf-${i}` }));
+  }
+  for (let i = 1; i <= 9; i++) {
+    await ctx.storage.reviews.put(`w-five-${i}`, review({ productId: "kettle", stars: 5, status: "published", orderId: `wv-${i}` }));
+  }
+  await ctx.storage.ratings.put("kettle", { rating: { value: 4.5, scale_min: 1, scale_max: 5, count: 20 }, turn: 1 });
+
   await ctx.storage.reviews.put("t1", review({ productId: "tent", stars: 5, status: "published" }));
   await ctx.storage.ratings.put("tent", { value: 5, scale_min: 1, scale_max: 5, count: 1 });
 
-  // Public read responses stay 100% backwards-compatible.
+  // Public read responses stay 100% backwards-compatible before any mutation.
   assert.deepEqual(await publicRating(ctx, "mug"), {
     productId: "mug",
-    rating: { value: 4.5, scale_min: 1, scale_max: 5, count: 2 },
+    rating: { value: 4.5, scale_min: 1, scale_max: 5, count: 20 },
   });
   assert.deepEqual((await publicList(ctx, "tent")).rating, {
     value: 5, scale_min: 1, scale_max: 5, count: 1,
   });
 
-  // Publishing m3 on a legacy row runs in O(1) without scanning reviews.
-  const pubMeter = bridgeMeter(ctx);
-  assert.equal((await press(pubMeter.ctx, "publish:m3")).toast.type, "success");
-  assert.equal(pubMeter.total, 4);
-  assert.equal(pubMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
-  const afterDelta = await ctx.storage.ratings.get("mug");
-  assert.equal(afterDelta.count, 3);
-  assert.equal(afterDelta.counts, undefined, "counts stays absent until cron computes exact buckets");
+  // Hiding one 5★ review from a legacy row must rebuild exact counts (84/19 = 4.4), never approximate (90-5)/19 = 4.5.
+  const hideMeter = bridgeMeter(ctx);
+  assert.equal((await press(hideMeter.ctx, "hide:five-9")).toast.type, "success");
+  assert.ok(hideMeter.total <= BRIDGE_LIMIT, `legacy hide used ${hideMeter.total} calls`);
+  const mugKept = await ctx.storage.ratings.get("mug");
+  assert.equal(Object.getPrototypeOf(mugKept), Object.prototype);
+  assert.deepEqual(mugKept, {
+    value: 4.4, count: 19, sum: 84, counts: [0, 0, 0, 11, 8], turn: 2, epoch: 1,
+  });
+  assert.deepEqual(await publicRating(ctx, "mug"), {
+    productId: "mug",
+    rating: { value: 4.4, scale_min: 1, scale_max: 5, count: 19 },
+  });
 
-  // Cron reconciliation upgrades both legacy rows with exact 5-star counts.
+  // Same exact rebuild when legacy row is wrapped in `{ rating, turn }`.
+  const wrappedMeter = bridgeMeter(ctx);
+  assert.equal((await press(wrappedMeter.ctx, "hide:w-five-9")).toast.type, "success");
+  assert.ok(wrappedMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(await ctx.storage.ratings.get("kettle"), {
+    value: 4.4, count: 19, sum: 84, counts: [0, 0, 0, 11, 8], turn: 1, epoch: 1,
+  });
+
+  // Cron reconciliation upgrades remaining unmutated legacy rows with exact 5-star counts.
   const cronMeter = bridgeMeter(ctx);
   await run(cronMeter.ctx);
   assert.ok(cronMeter.total <= BRIDGE_LIMIT);
-  assert.deepEqual(await ctx.storage.ratings.get("mug"), {
-    value: 3.3, count: 3, sum: 10, counts: [1, 0, 0, 1, 1], turn: 2, epoch: 1,
-  });
   assert.deepEqual(await ctx.storage.ratings.get("tent"), {
     value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 1, epoch: 1,
+  });
+});
+
+test("oversized legacy product (>2,500 reviews) marks dirty and heals in cron without publishing drifted average", async () => {
+  const ctx = store();
+  // 1,430x4★ + 1,170x5★ = 11,570 / 2,600 = 4.45 -> rounds to 4.5.
+  // Hiding one 5★ yields 11,565 / 2,599 = 4.4498 -> exact 4.4 (naive approx (4.5*2600 - 5)/2599 = 4.5!).
+  for (let n = 1; n <= 1430; n++) {
+    await ctx.storage.reviews.put(`f-${n}`, review({ productId: "legacy-big", stars: 4, status: "published", orderId: `lf-${n}` }));
+  }
+  for (let n = 1; n <= 1170; n++) {
+    await ctx.storage.reviews.put(`v-${n}`, review({ productId: "legacy-big", stars: 5, status: "published", orderId: `lv-${n}` }));
+  }
+  const legacyRow = { value: 4.5, count: 2600, turn: 1 };
+  await ctx.storage.ratings.put("legacy-big", legacyRow);
+
+  const hideMeter = bridgeMeter(ctx);
+  await assert.rejects(press(hideMeter.ctx, "hide:v-1170"), /could not be brought up to date/);
+  assert.ok(hideMeter.total <= BRIDGE_LIMIT, `oversized legacy hide used ${hideMeter.total} calls`);
+  assert.equal(hideMeter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 0);
+  // Legacy row was NOT overwritten with a drifted average; product is queued in dirty list.
+  assert.deepEqual(await ctx.storage.ratings.get("legacy-big"), legacyRow);
+  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["legacy-big"]);
+
+  for (let tick = 1; tick <= 5; tick++) {
+    const tMeter = bridgeMeter(ctx);
+    await run(tMeter.ctx);
+    assert.ok(tMeter.total <= BRIDGE_LIMIT, `tick ${tick} used ${tMeter.total} calls`);
+    if ((await ctx.storage.ratings.get("legacy-big"))?.counts) break;
+  }
+  assert.deepEqual(await ctx.storage.ratings.get("legacy-big"), {
+    value: 4.4, count: 2599, sum: 11565, counts: [0, 0, 0, 1430, 1169], turn: 2, epoch: 1,
   });
 });
 
@@ -204,32 +259,32 @@ test("concurrent review submission during a multi-tick cron rebuild is never clo
   for (let n = 1; n <= 2500; n++) {
     await ctx.storage.reviews.put(`r${n}`, review({ stars: 5, status: "published", orderId: `o-${n}` }));
   }
-  await ctx.storage.ratings.put("mug", { value: 5, count: 2500, turn: 1 });
+  await ctx.storage.ratings.put("mug", { value: 5, count: 2499, sum: 12495, counts: [0, 0, 0, 0, 2499], turn: 1, epoch: 0 });
 
   // Tick 1 scans partial pages and saves cursor progress.
   const tick1 = bridgeMeter(ctx);
   await run(tick1.ctx);
   assert.ok(tick1.total <= BRIDGE_LIMIT);
-  assert.equal((await ctx.storage.ratings.get("mug")).counts, undefined);
+  assert.equal((await ctx.storage.ratings.get("mug")).epoch, 0);
 
-  // Between Tick 1 and Tick 2, a new 1-star review is published via moderation.
+  // Between Tick 1 and Tick 2, a new 1-star review is published via moderation in O(1).
   await ctx.storage.reviews.put("r2501", review({ stars: 1, status: "pending", orderId: "o-2501" }));
   await press(ctx, "publish:r2501");
-  assert.equal((await ctx.storage.ratings.get("mug")).count, 2501);
+  assert.equal((await ctx.storage.ratings.get("mug")).count, 2500);
   assert.equal((await ctx.storage.ratings.get("mug")).turn, 2);
 
   // Tick 2 finishes the stale scan, detects revision change on CAS, and does NOT clobber turn 2.
   const tick2 = bridgeMeter(ctx);
   await run(tick2.ctx);
   assert.ok(tick2.total <= BRIDGE_LIMIT);
-  assert.equal((await ctx.storage.ratings.get("mug")).count, 2501);
+  assert.equal((await ctx.storage.ratings.get("mug")).turn, 2);
 
   // Subsequent ticks re-scan cleanly and produce exact counts including r2501.
   for (let tick = 3; tick <= 6; tick++) {
     const meter = bridgeMeter(ctx);
     await run(meter.ctx);
     assert.ok(meter.total <= BRIDGE_LIMIT);
-    if ((await ctx.storage.ratings.get("mug")).counts) break;
+    if ((await ctx.storage.ratings.get("mug")).epoch === 1) break;
   }
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
     value: 5, count: 2501, sum: 12501, counts: [1, 0, 0, 0, 2500], turn: 3, epoch: 1,
@@ -298,7 +353,7 @@ test("hot busy product CAS conflicts never starve other drifted or missing produ
   for (let n = 1; n <= 2500; n++) {
     await ctx.storage.reviews.put(`hot-${n}`, review({ productId: "hot", stars: 5, status: "published", orderId: `h-${n}` }));
   }
-  await ctx.storage.ratings.put("hot", { value: 5, count: 2500, turn: 1 });
+  await ctx.storage.ratings.put("hot", { value: 5, count: 2499, sum: 12495, counts: [0, 0, 0, 0, 2499], turn: 1, epoch: 0 });
   await ctx.storage.reviews.put("cold-1", review({ productId: "cold", stars: 4, status: "published", orderId: "c-1" }));
   await ctx.storage.ratings.put("cold", { value: 1, count: 99 });
   await ctx.storage.reviews.put("missing-1", review({ productId: "missing", stars: 3, status: "published", orderId: "m-1" }));
@@ -347,21 +402,20 @@ test("epoch prevents 2,600-review concurrent overflow and 0-review ABA double-ap
   await large.storage.reviews.put("target", review({ stars: 5, status: "pending", orderId: "l-target" }));
   await large.storage.ratings.put("mug", { value: 5, count: 2600, sum: 13000, counts: [0, 0, 0, 0, 2600], turn: 1, epoch: 0 });
 
-  const origGetVersioned = large.storage.ratings.getVersioned;
+  const origCas = large.storage.ratings.compareAndSet;
   let injected = false;
-  large.storage.ratings.getVersioned = async id => {
-    const stored = await origGetVersioned(id);
+  large.storage.ratings.compareAndSet = async (id, expected, data) => {
     if (!injected && id === "mug") {
       injected = true;
       assert.equal((await press(large, "hide:target")).toast.type, "success");
     }
-    return stored;
+    return origCas(id, expected, data);
   };
-  // Wait: `target` starts pending, so publish:target runs first (+1), gets intercepted at ratings.getVersioned,
-  // and `hide:target` runs in between (-1) -> publish:target retries +1 in O(1) and converges to 2600.
+  // `target` starts pending, so publish:target commits `published` (+1), gets intercepted before
+  // ratings.compareAndSet, and `hide:target` runs in between (-1) -> publish:target retries +1 in O(1).
   const pubMeter = bridgeMeter(large);
   assert.equal((await press(pubMeter.ctx, "publish:target")).toast.type, "success");
-  large.storage.ratings.getVersioned = origGetVersioned;
+  large.storage.ratings.compareAndSet = origCas;
   assert.equal(injected, true);
   assert.ok(pubMeter.total <= 10, `2,600-review concurrent publish+hide used ${pubMeter.total} calls`);
   assert.deepEqual(await large.storage.ratings.get("mug"), {
@@ -372,24 +426,144 @@ test("epoch prevents 2,600-review concurrent overflow and 0-review ABA double-ap
   // must detect epoch bump and never double-apply to count: 2.
   const aba = store();
   await aba.storage.reviews.put("five", review({ stars: 5, status: "pending", orderId: "aba-5" }));
-  const abaGetVersioned = aba.storage.ratings.getVersioned;
+  const abaCas = aba.storage.ratings.compareAndSet;
   let abaStep = 0;
-  aba.storage.ratings.getVersioned = async id => {
-    const stored = await abaGetVersioned(id);
+  aba.storage.ratings.compareAndSet = async (id, expected, data) => {
     if (abaStep === 0 && id === "mug") {
       abaStep = 1;
       assert.equal((await press(aba, "hide:five")).toast.type, "success");
       assert.equal((await press(aba, "publish:five")).toast.type, "success");
     }
-    return stored;
+    return abaCas(id, expected, data);
   };
   const abaMeter = bridgeMeter(aba);
   assert.equal((await press(abaMeter.ctx, "publish:five")).toast.type, "success");
-  aba.storage.ratings.getVersioned = abaGetVersioned;
+  aba.storage.ratings.compareAndSet = abaCas;
   assert.equal(abaStep, 1);
   assert.ok(abaMeter.total <= BRIDGE_LIMIT);
   assert.deepEqual(await aba.storage.ratings.get("mug"), {
     value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 3, epoch: 2,
+  });
+});
+
+test("pre-commit recount boundary prevents double-counting after reviews.compareAndSet while preserving O(1) concurrent deltas", async () => {
+  // Case A: Starting from absent (null) ratings row, pause publish right after reviews.compareAndSet,
+  // run concurrent repeated publish (which recounts count: 1, epoch: 1), then resume original publish.
+  const absentCtx = store();
+  await absentCtx.storage.reviews.put("r1", review({ stars: 5, status: "pending", orderId: "pc-1" }));
+  const origAbsentReviewsCas = absentCtx.storage.reviews.compareAndSet;
+  let absentInjected = false;
+  absentCtx.storage.reviews.compareAndSet = async (id, expected, data) => {
+    const res = await origAbsentReviewsCas(id, expected, data);
+    if (!absentInjected && id === "r1" && res.applied) {
+      absentInjected = true;
+      assert.equal((await press(absentCtx, "publish:r1")).toast.type, "success");
+      assert.deepEqual(await absentCtx.storage.ratings.get("mug"), {
+        value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 1, epoch: 1,
+      });
+    }
+    return res;
+  };
+  const absentMeter = bridgeMeter(absentCtx);
+  assert.equal((await press(absentMeter.ctx, "publish:r1")).toast.type, "success");
+  absentCtx.storage.reviews.compareAndSet = origAbsentReviewsCas;
+  assert.equal(absentInjected, true);
+  assert.ok(absentMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(await absentCtx.storage.ratings.get("mug"), {
+    value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 2, epoch: 2,
+  });
+
+  // Case B: Starting from existing epoch: 0 row, pause publish right after reviews.compareAndSet,
+  // run concurrent explicit refresh (which recounts count: 2, epoch: 1), then resume original publish.
+  const existingCtx = store();
+  await existingCtx.storage.reviews.put("r0", review({ stars: 4, status: "published", orderId: "pe-0" }));
+  await existingCtx.storage.reviews.put("r1", review({ stars: 5, status: "pending", orderId: "pe-1" }));
+  await existingCtx.storage.ratings.put("mug", { value: 4, count: 1, sum: 4, counts: [0, 0, 0, 1, 0], turn: 1, epoch: 0 });
+  const origExistingReviewsCas = existingCtx.storage.reviews.compareAndSet;
+  let existingInjected = false;
+  existingCtx.storage.reviews.compareAndSet = async (id, expected, data) => {
+    const res = await origExistingReviewsCas(id, expected, data);
+    if (!existingInjected && id === "r1" && res.applied) {
+      existingInjected = true;
+      assert.equal((await press(existingCtx, "refresh:r1")).toast.type, "success");
+      assert.deepEqual(await existingCtx.storage.ratings.get("mug"), {
+        value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 2, epoch: 1,
+      });
+    }
+    return res;
+  };
+  const existingMeter = bridgeMeter(existingCtx);
+  assert.equal((await press(existingMeter.ctx, "publish:r1")).toast.type, "success");
+  existingCtx.storage.reviews.compareAndSet = origExistingReviewsCas;
+  assert.equal(existingInjected, true);
+  assert.ok(existingMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(await existingCtx.storage.ratings.get("mug"), {
+    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 3, epoch: 2,
+  });
+
+  // Case C: Concurrent addReview (send) paused right after reviews.compareAndSet with explicit refresh
+  // recounting count: 1, epoch: 1 must converge to count: 1 (NOT 2).
+  const sendRecountCtx = store();
+  const shippedAt = new Date(Date.now() - 15 * DAY).toISOString();
+  await sendRecountCtx.storage.shipped.put("order-sr", {
+    orderId: "order-sr", shippedAt, email: "sr@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(sendRecountCtx);
+  const [srLink] = reviewLinks(sendRecountCtx.sent[0]);
+  const origSrReviewsCas = sendRecountCtx.storage.reviews.compareAndSet;
+  let srInjected = false;
+  sendRecountCtx.storage.reviews.compareAndSet = async (id, expected, data) => {
+    const res = await origSrReviewsCas(id, expected, data);
+    if (!srInjected && res.applied) {
+      srInjected = true;
+      assert.equal((await press(sendRecountCtx, `refresh:${id}`)).toast.type, "success");
+    }
+    return res;
+  };
+  const srMeter = bridgeMeter(sendRecountCtx);
+  assert.deepEqual(await send(srMeter.ctx, fieldsOf(srLink, { stars: "5", name: "Sam T." })), { ok: true, result: "sent" });
+  sendRecountCtx.storage.reviews.compareAndSet = origSrReviewsCas;
+  assert.equal(srInjected, true);
+  assert.ok(srMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(await sendRecountCtx.storage.ratings.get("mug"), {
+    value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 2, epoch: 2,
+  });
+
+  // Case D: Concurrent addReview + addReview (pure incremental deltas, both starting from null, epoch: 0)
+  // still converge to count: 2 in O(1) with zero review queries.
+  const pairCtx = store();
+  for (let i = 1; i <= 2; i++) {
+    await pairCtx.storage.shipped.put(`order-p${i}`, {
+      orderId: `order-p${i}`, shippedAt, email: `p${i}@example.test`, name: "Sam Taylor",
+      lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+    });
+  }
+  await run(pairCtx);
+  const [link1] = reviewLinks(pairCtx.sent[0]);
+  const [link2] = reviewLinks(pairCtx.sent[1]);
+  const origPairReviewsCas = pairCtx.storage.reviews.compareAndSet;
+  let pairInjected = false;
+  let secondMeter;
+  pairCtx.storage.reviews.compareAndSet = async (id, expected, data) => {
+    const res = await origPairReviewsCas(id, expected, data);
+    if (!pairInjected && res.applied) {
+      pairInjected = true;
+      secondMeter = bridgeMeter(pairCtx);
+      assert.deepEqual(await send(secondMeter.ctx, fieldsOf(link2, { stars: "4", name: "Buyer 2" })), { ok: true, result: "sent" });
+    }
+    return res;
+  };
+  const firstMeter = bridgeMeter(pairCtx);
+  assert.deepEqual(await send(firstMeter.ctx, fieldsOf(link1, { stars: "5", name: "Buyer 1" })), { ok: true, result: "sent" });
+  pairCtx.storage.reviews.compareAndSet = origPairReviewsCas;
+  assert.equal(pairInjected, true);
+  assert.equal(firstMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
+  assert.equal(secondMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
+  assert.ok(firstMeter.total <= 10, `first concurrent send used ${firstMeter.total} calls`);
+  assert.equal(secondMeter.total, 7);
+  assert.deepEqual(await pairCtx.storage.ratings.get("mug"), {
+    value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 2, epoch: 0,
   });
 });
 

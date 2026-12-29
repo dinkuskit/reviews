@@ -1,5 +1,5 @@
 import type { PluginContext } from "emdash/plugin";
-import { emptyStarCounts, ratingFromCounts, roundRating, SCALE_MAX, SCALE_MIN, stars, type Rating, type StarCounts } from "./rating.js";
+import { emptyStarCounts, ratingFromCounts, SCALE_MAX, SCALE_MIN, stars, type Rating, type StarCounts } from "./rating.js";
 
 /**
  * Review records, kept in the store's own database in this plugin's storage
@@ -187,12 +187,16 @@ function ratingRecord(counts: StarCounts, turn: number, epoch: number): { rating
   };
 }
 
+type VersionedRating = { value: unknown; revision: string } | null;
+
 /**
  * Incrementally updates a product's rating row (`getVersioned` + `compareAndSet`, 2 bridge calls)
- * when a review transitions into or out of `published`. Uses the monotonic `epoch` on `Kept` so
- * CAS retries proceed in O(1) when only incremental deltas competed, and fall back to a bounded
- * recount only if a full-scan recount ran concurrently. Falls back to `refreshRating` when the
- * stored row is missing on a decrement, corrupt, or underflows a star bucket.
+ * when a review transitions into or out of `published`. Callers pass `initial` read before the
+ * review write commits so `baseEpoch` captures any full-scan recount (`refreshRating` /
+ * `reconcileRatings`) that ran after the pre-commit boundary while reusing that snapshot on
+ * attempt 0 (0 extra calls on the happy path). Falls back to `refreshRating` when the stored row
+ * is missing on a decrement, corrupt, a pre-upgrade legacy row lacking exact `counts`, underflows
+ * a star bucket, or sees an incremented `epoch`.
  */
 async function applyRatingDelta(
   ctx: PluginContext,
@@ -200,20 +204,24 @@ async function applyRatingDelta(
   starValue: number,
   delta: 1 | -1,
   budget: RatingBudget = { used: 0, limit: 30 },
+  initial?: VersionedRating,
 ): Promise<Rating | null> {
   if (stars(starValue) === null) throw new TypeError("a published review must hold 1 to 5 whole stars");
   let baseEpoch: number | undefined;
+  let before = initial;
   for (let attempt = 0; attempt < REFRESH_TRIES; attempt++) {
-    if (budget.used + 2 > budget.limit) break;
-    budget.used += 1;
-    const before = await ratings(ctx).getVersioned(productId);
-    if (!before) {
-      if (delta < 0) return refreshRating(ctx, productId, budget);
-      if (baseEpoch === undefined) {
-        baseEpoch = 0;
-      } else if (baseEpoch > 0) {
-        return refreshRating(ctx, productId, budget);
-      }
+    if (before === undefined) {
+      if (budget.used + 2 > budget.limit) break;
+      budget.used += 1;
+      before = await ratings(ctx).getVersioned(productId);
+    } else if (budget.used + 1 > budget.limit) {
+      break;
+    }
+    const current = before;
+    before = undefined;
+    if (!current) {
+      if (delta < 0 || baseEpoch !== undefined) return refreshRating(ctx, productId, budget);
+      baseEpoch = 0;
       const counts = emptyStarCounts();
       counts[starValue - 1] = 1;
       const { rating, next } = ratingRecord(counts, 1, 0);
@@ -221,40 +229,21 @@ async function applyRatingDelta(
       if ((await ratings(ctx).compareAndSet(productId, null, next)).applied) return rating;
       continue;
     }
-    const parsed = kept(before.value);
-    if (!parsed) return refreshRating(ctx, productId, budget);
+    const parsed = kept(current.value);
+    if (!parsed || !parsed.counts) return refreshRating(ctx, productId, budget);
     const currentEpoch = parsed.epoch ?? 0;
     if (baseEpoch === undefined) {
       baseEpoch = currentEpoch;
     } else if (currentEpoch > baseEpoch) {
       return refreshRating(ctx, productId, budget);
     }
-    let next: Kept;
-    if (parsed.counts) {
-      const counts: StarCounts = [...parsed.counts];
-      const updated = counts[starValue - 1]! + delta;
-      if (updated < 0) return refreshRating(ctx, productId, budget);
-      counts[starValue - 1] = updated;
-      next = ratingRecord(counts, parsed.turn + 1, currentEpoch).next;
-    } else if (parsed.count === 0) {
-      if (delta < 0) return refreshRating(ctx, productId, budget);
-      const counts = emptyStarCounts();
-      counts[starValue - 1] = 1;
-      next = ratingRecord(counts, parsed.turn + 1, currentEpoch).next;
-    } else if (parsed.count === 1 && delta < 0) {
-      next = ratingRecord(emptyStarCounts(), parsed.turn + 1, currentEpoch).next;
-    } else {
-      // Pre-upgrade legacy row without 5-star counts: update count/average in O(1) without
-      // fabricating `counts` so background reconciliation upgrades it to exact counts.
-      const nextCount = parsed.count + delta;
-      const approxSum = Math.round(parsed.value * parsed.count) + delta * starValue;
-      const nextSum = Math.max(nextCount, Math.min(nextCount * SCALE_MAX, approxSum));
-      next = { value: roundRating(nextSum, nextCount), count: nextCount, turn: parsed.turn + 1, epoch: currentEpoch };
-    }
+    const counts: StarCounts = [...parsed.counts];
+    const updated = counts[starValue - 1]! + delta;
+    if (updated < 0) return refreshRating(ctx, productId, budget);
+    counts[starValue - 1] = updated;
+    const { rating, next } = ratingRecord(counts, parsed.turn + 1, currentEpoch);
     budget.used += 1;
-    if ((await ratings(ctx).compareAndSet(productId, before.revision, next)).applied) {
-      return next.count > 0 ? { value: next.value, scale_min: SCALE_MIN, scale_max: SCALE_MAX, count: next.count } : null;
-    }
+    if ((await ratings(ctx).compareAndSet(productId, current.revision, next)).applied) return rating;
   }
   throw new Error(RATING_NOT_SAVED);
 }
@@ -687,6 +676,14 @@ async function change(ctx: PluginContext, id: string, edit: (current: Review) =>
   if (!stored || !current) return null;
   const next = edit(current);
   const already = next.status === current.status;
+  const wasPublished = current.status === "published";
+  const nowPublished = next.status === "published";
+  const ratingChanges = wasPublished !== nowPublished;
+  let beforeRating: VersionedRating | undefined;
+  if (ratingChanges) {
+    budget.used += 1;
+    beforeRating = await ratings(ctx).getVersioned(current.productId);
+  }
   budget.used += 1;
   if (!(await reviews(ctx).compareAndSet(id, stored.revision, next)).applied) {
     if (!bringRatingUpToDate) return null;
@@ -697,11 +694,9 @@ async function change(ctx: PluginContext, id: string, edit: (current: Review) =>
       refreshRating(ctx, latest.productId, reserved).then(() => undefined));
     return latest;
   }
-  const wasPublished = current.status === "published";
-  const nowPublished = next.status === "published";
-  if (wasPublished !== nowPublished) {
+  if (ratingChanges) {
     await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
-      applyRatingDelta(ctx, next.productId, current.stars, nowPublished ? 1 : -1, reserved).then(() => undefined));
+      applyRatingDelta(ctx, next.productId, current.stars, nowPublished ? 1 : -1, reserved, beforeRating).then(() => undefined));
   } else if (bringRatingUpToDate && already) {
     await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
       refreshRating(ctx, next.productId, reserved).then(() => undefined));
@@ -736,10 +731,15 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
  */
 export async function addReview(ctx: PluginContext, id: string, next: Review, budget: RatingBudget = { used: 1, limit: 30 }): Promise<boolean> {
   if (!review(next)) throw new TypeError("not a review");
+  let beforeRating: VersionedRating | undefined;
+  if (next.status === "published" && budget.used + 1 <= budget.limit) {
+    budget.used += 1;
+    beforeRating = await ratings(ctx).getVersioned(next.productId);
+  }
   if (!(await reviews(ctx).compareAndSet(id, null, next)).applied) return false;
   if (next.status === "published") {
     await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
-      applyRatingDelta(ctx, next.productId, next.stars, 1, reserved).then(() => undefined));
+      applyRatingDelta(ctx, next.productId, next.stars, 1, reserved, beforeRating).then(() => undefined));
   }
   return true;
 }
