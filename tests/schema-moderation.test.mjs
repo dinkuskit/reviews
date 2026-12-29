@@ -157,7 +157,7 @@ test("admin page load, save settings, invalid cursor, and contended multi-page r
   ctx.storage.ratings.compareAndSet = origRatingCas;
 });
 
-test("a 2,001-review legacy submission upgrades in 28 calls, subsequent 2,301-review submission updates incrementally in 7 calls, and admin refresh enforces the 30-call cap", async () => {
+test("a 2,001-review legacy submission upgrades in 28 calls, subsequent 2,301-review submission updates incrementally in 8 calls, and admin refresh enforces the 30-call cap", async () => {
   const ctx = store();
   for (let n = 1; n <= 2000; n++) {
     await ctx.storage.reviews.put(`r${n}`, published(n <= 1100 ? 4 : 5, `o-${n}`));
@@ -196,7 +196,7 @@ test("a 2,001-review legacy submission upgrades in 28 calls, subsequent 2,301-re
 
   const send2301Meter = bridgeMeter(ctx);
   assert.deepEqual(await send(send2301Meter.ctx, { ...fieldsOf(link2301), stars: "5", name: "Alex R." }), { ok: true, result: "sent" });
-  assert.equal(send2301Meter.total, 7);
+  assert.equal(send2301Meter.total, 8);
   assert.equal(send2301Meter.calls.filter(call => call === "storage.reviews.query").length, 0);
   assert.equal((await ratingOf(ctx)).count, 2301);
 

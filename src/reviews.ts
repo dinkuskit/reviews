@@ -222,6 +222,28 @@ async function applyRatingDelta(
     if (!current) return refreshRating(ctx, productId, budget, current);
     const parsed = kept(current.value);
     if (!parsed || !parsed.counts) return refreshRating(ctx, productId, budget, current);
+    if (attempt === 0) {
+      if (budget.used + 2 > budget.limit) break;
+      budget.used += 1;
+      const storedRec = await ctx.kv.getVersioned<unknown>(RATING_RECONCILE);
+      const rec = parseReconcileState(storedRec?.value ?? null);
+      if (isProductDirty(rec, productId)) {
+        const rebuilt = await refreshRating(ctx, productId, budget, current);
+        if (storedRec && budget.used + 1 <= budget.limit) {
+          const nextDirty = rec.dirty?.filter(id => id !== productId);
+          const nextDirtyDeferred = rec.dirtyDeferred?.filter(id => id !== productId);
+          const nextState: ReconcileState = { ...rec };
+          if (nextDirty?.length) nextState.dirty = nextDirty; else delete nextState.dirty;
+          if (nextDirtyDeferred?.length) nextState.dirtyDeferred = nextDirtyDeferred; else delete nextState.dirtyDeferred;
+          if (nextState.active?.productId === productId && (nextState.active.source === "dirty" || nextState.active.source === "dirty-deferred")) {
+            delete nextState.active;
+          }
+          budget.used += 1;
+          await ctx.kv.compareAndSet(RATING_RECONCILE, storedRec.revision, nextState).catch(() => undefined);
+        }
+        return rebuilt;
+      }
+    }
     const currentEpoch = parsed.epoch ?? 0;
     if (baseEpoch === undefined) {
       baseEpoch = currentEpoch;
@@ -310,7 +332,7 @@ const RECONCILE_RATINGS_PAGE = 20;
 const RECONCILE_REVIEWS_PAGE = 100;
 const RECONCILE_DIRTY_MAX = 50;
 
-type ReconcileSource = "dirty" | "sweep" | "deferred";
+type ReconcileSource = "dirty" | "dirty-deferred" | "sweep" | "deferred";
 
 interface ReconcileActive {
   productId: string;
@@ -330,6 +352,7 @@ interface ReconcileState {
   reviewsCursor?: string;
   reviewsDone?: boolean;
   dirty?: string[];
+  dirtyDeferred?: string[];
   deferred?: string[];
   queue: string[];
   active?: ReconcileActive;
@@ -363,7 +386,8 @@ function parseReconcileActive(value: unknown): ReconcileActive | undefined {
   if (startRevision === undefined) return undefined;
   const startTurn = typeof row.startTurn === "number" && Number.isInteger(row.startTurn) && row.startTurn >= 0 ? row.startTurn : 0;
   const startEpoch = typeof row.startEpoch === "number" && Number.isInteger(row.startEpoch) && row.startEpoch >= 0 ? row.startEpoch : 0;
-  const source: ReconcileSource = row.source === "dirty" || row.source === "deferred" ? row.source : "sweep";
+  const source: ReconcileSource =
+    row.source === "dirty" || row.source === "dirty-deferred" || row.source === "deferred" ? row.source : "sweep";
   const expected = row.expected !== undefined ? kept(row.expected) ?? undefined : undefined;
   return {
     productId: row.productId,
@@ -382,6 +406,7 @@ function parseReconcileState(value: unknown): ReconcileState {
   const row = value as Record<string, unknown>;
   const phase = row.phase === "reviews" ? "reviews" : "ratings";
   const dirty = parseIdList(row.dirty, RECONCILE_DIRTY_MAX);
+  const dirtyDeferred = parseIdList(row.dirtyDeferred, RECONCILE_DIRTY_MAX);
   const deferred = parseIdList(row.deferred, RECONCILE_DIRTY_MAX);
   const queue = parseIdList(row.queue, RECONCILE_REVIEWS_PAGE);
   const active = parseReconcileActive(row.active);
@@ -392,6 +417,7 @@ function parseReconcileState(value: unknown): ReconcileState {
     ...(typeof row.reviewsCursor === "string" && row.reviewsCursor ? { reviewsCursor: row.reviewsCursor } : {}),
     ...(row.reviewsDone === true ? { reviewsDone: true } : {}),
     ...(dirty.length > 0 ? { dirty } : {}),
+    ...(dirtyDeferred.length > 0 ? { dirtyDeferred } : {}),
     ...(deferred.length > 0 ? { deferred } : {}),
     queue,
     ...(active ? { active } : {}),
@@ -402,6 +428,11 @@ function pushBounded(list: string[] | undefined, id: string): string[] {
   const next = list ? [...list] : [];
   if (!next.includes(id) && next.length < RECONCILE_DIRTY_MAX) next.push(id);
   return next;
+}
+
+function isProductDirty(state: ReconcileState, productId: string): boolean {
+  if (state.dirty?.includes(productId) || state.dirtyDeferred?.includes(productId)) return true;
+  return state.active?.productId === productId && (state.active.source === "dirty" || state.active.source === "dirty-deferred");
 }
 
 /**
@@ -467,10 +498,17 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
     return true;
   };
 
+  const deferProduct = (active: ReconcileActive): void => {
+    if (active.source === "dirty") state.dirtyDeferred = pushBounded(state.dirtyDeferred, active.productId);
+    else if (active.source === "dirty-deferred") state.dirty = pushBounded(state.dirty, active.productId);
+    else if (active.source === "sweep") state.deferred = pushBounded(state.deferred, active.productId);
+  };
+
   while (true) {
     if (state.active) {
       if (budget.used + 3 > budget.limit) break;
       const active = state.active;
+      const isDeferredPhase = active.source === "deferred" || active.source === "dirty-deferred";
       budget.used += 1;
       let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
       try {
@@ -481,10 +519,10 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
         });
       } catch (error) {
         if (!cursorRejected(error)) throw error;
-        if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+        deferProduct(active);
         delete state.active;
         dirty = true;
-        if (active.source === "deferred") break;
+        if (isDeferredPhase) break;
         continue;
       }
       for (const { data } of page.items) {
@@ -492,10 +530,10 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
         if (found) active.counts[found.stars - 1]! += 1;
       }
       if (page.hasMore && (!page.cursor || page.cursor === active.reviewCursor)) {
-        if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+        deferProduct(active);
         delete state.active;
         dirty = true;
-        if (active.source === "deferred") break;
+        if (isDeferredPhase) break;
         continue;
       }
       if (page.hasMore && page.cursor) {
@@ -517,12 +555,12 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
         budget.used += 1;
         if (!(await ratings(ctx).compareAndSet(active.productId, active.startRevision, next)).applied) {
           conflicted = true;
-          if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+          deferProduct(active);
         }
       }
       delete state.active;
       dirty = true;
-      if (conflicted && active.source === "deferred") break;
+      if (conflicted && isDeferredPhase) break;
       continue;
     }
 
@@ -584,6 +622,14 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
     }
 
     if (state.reviewsDone) {
+      if (state.dirtyDeferred && state.dirtyDeferred.length > 0) {
+        if (budget.used + 4 > budget.limit) break;
+        const productId = state.dirtyDeferred.shift()!;
+        if (state.dirtyDeferred.length === 0) delete state.dirtyDeferred;
+        await beginProduct(productId, "dirty-deferred");
+        dirty = true;
+        continue;
+      }
       if (state.deferred && state.deferred.length > 0) {
         if (budget.used + 4 > budget.limit) break;
         const productId = state.deferred.shift()!;

@@ -47,8 +47,8 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
     const res = await send(meter.ctx, fieldsOf(link, { stars: stars[i], name: `Buyer ${i + 1}` }));
     assert.deepEqual(res, { ok: true, result: "sent" });
     // First submission bootstraps the missing (`null`) ratings row via recount (1 query, 8 calls total);
-    // every subsequent submission updates the initialized row incrementally in O(1) (0 queries, 7 calls).
-    assert.equal(meter.total, i === 0 ? 8 : 7);
+    // every subsequent submission updates the initialized row incrementally in O(1) (0 queries, 8 calls incl. dirty check).
+    assert.equal(meter.total, 8);
     assert.equal(meter.calls.filter(c => c === "storage.reviews.query").length, i === 0 ? 1 : 0);
     assert.equal(meter.calls.filter(c => c === "storage.ratings.getVersioned").length, 1);
     assert.equal(meter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 1);
@@ -59,11 +59,11 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
     value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 3, epoch: 1,
   });
 
-  // Hide the 2-star review: 4 bridge calls total, 0 review queries.
+  // Hide the 2-star review: 5 bridge calls total (incl. dirty check), 0 review queries.
   const twoId = [...ctx.storage.reviews.rows.entries()].find(([, row]) => row.data.stars === 2)[0];
   const hideMeter = bridgeMeter(ctx);
   assert.equal((await press(hideMeter.ctx, `hide:${twoId}`)).toast.type, "success");
-  assert.equal(hideMeter.total, 4);
+  assert.equal(hideMeter.total, 5);
   assert.equal(hideMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
     value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 1,
@@ -78,10 +78,10 @@ test("incremental create and moderation transitions maintain 5-star counts in O(
     value: 4.5, count: 2, sum: 9, counts: [0, 0, 0, 1, 1], turn: 4, epoch: 1,
   });
 
-  // Re-publish the 2-star review incrementally in 4 calls.
+  // Re-publish the 2-star review incrementally in 5 calls (incl. dirty check).
   const pubMeter = bridgeMeter(ctx);
   assert.equal((await press(pubMeter.ctx, `publish:${twoId}`)).toast.type, "success");
-  assert.equal(pubMeter.total, 4);
+  assert.equal(pubMeter.total, 5);
   assert.deepEqual(await ctx.storage.ratings.get("mug"), {
     value: 3.7, count: 3, sum: 11, counts: [0, 1, 0, 1, 1], turn: 5, epoch: 1,
   });
@@ -580,7 +580,7 @@ test("pre-commit recount boundary prevents double-counting after reviews.compare
   assert.equal(firstMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
   assert.equal(secondMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
   assert.ok(firstMeter.total <= 10, `first concurrent send used ${firstMeter.total} calls`);
-  assert.equal(secondMeter.total, 7);
+  assert.equal(secondMeter.total, 8);
   assert.deepEqual(await pairCtx.storage.ratings.get("mug"), {
     value: 4, count: 3, sum: 12, counts: [0, 0, 1, 1, 1], turn: 3, epoch: 0,
   });
@@ -778,5 +778,39 @@ test("corrupt ratings row on 2,800-review product fails closed within 30 calls a
   }
   assert.deepEqual(await ctx.storage.ratings.get("huge"), {
     value: 5, count: 2801, sum: 14001, counts: [1, 0, 0, 0, 2800], turn: 1, epoch: 1,
+  });
+});
+
+test("known-dirty product recounts before applying another delta after failed Hide CAS (no double-count)", async () => {
+  const ctx = store();
+  await ctx.storage.reviews.put("r1", review({ productId: "mug", stars: 5, status: "published", orderId: "dirty-1" }));
+  await ctx.storage.ratings.put("mug", { value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 1, epoch: 0 });
+
+  // Hide commits the review as hidden, but all rating CAS attempts fail -> mug enters dirty queue at count: 1.
+  const origCas = ctx.storage.ratings.compareAndSet;
+  ctx.storage.ratings.compareAndSet = async () => ({ applied: false });
+  const hideFailMeter = bridgeMeter(ctx);
+  await assert.rejects(press(hideFailMeter.ctx, "hide:r1"), /could not be brought up to date/);
+  ctx.storage.ratings.compareAndSet = origCas;
+  assert.ok(hideFailMeter.total <= BRIDGE_LIMIT);
+  assert.equal((await ctx.storage.reviews.get("r1")).status, "hidden");
+  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["mug"]);
+
+  // Restore CAS and press Publish before cron: must detect mug is dirty, recount to exact count: 1 (NOT 2),
+  // and clear mug from dirty so the next Hide returns to O(1) incremental CAS.
+  const publishMeter = bridgeMeter(ctx);
+  assert.equal((await press(publishMeter.ctx, "publish:r1")).toast.type, "success");
+  assert.ok(publishMeter.total <= BRIDGE_LIMIT);
+  assert.equal(publishMeter.calls.filter(c => c === "storage.reviews.query").length, 1);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), {
+    value: 5, count: 1, sum: 5, counts: [0, 0, 0, 0, 1], turn: 2, epoch: 1,
+  });
+  assert.equal((await ctx.kv.get("state:rating-reconcile"))?.dirty, undefined);
+
+  const nextHideMeter = bridgeMeter(ctx);
+  assert.equal((await press(nextHideMeter.ctx, "hide:r1")).toast.type, "success");
+  assert.equal(nextHideMeter.calls.filter(c => c === "storage.reviews.query").length, 0);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), {
+    value: 0, count: 0, sum: 0, counts: [0, 0, 0, 0, 0], turn: 3, epoch: 1,
   });
 });
