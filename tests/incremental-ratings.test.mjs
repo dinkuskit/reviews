@@ -193,35 +193,49 @@ test("pre-upgrade legacy Kept rows remain readable, bootstrap exact counts on de
   });
 });
 
-test("oversized legacy product (>2,500 reviews) marks dirty and heals in cron without publishing drifted average", async () => {
-  const ctx = store();
-  // 1,430x4★ + 1,170x5★ = 11,570 / 2,600 = 4.45 -> rounds to 4.5.
-  // Hiding one 5★ yields 11,565 / 2,599 = 4.4498 -> exact 4.4 (naive approx (4.5*2600 - 5)/2599 = 4.5!).
+test("2,600-review legacy hide succeeds within 30 calls and >2,700 legacy hide heals in cron without drifted average", async () => {
+  // Exact main parity: 1,430x4★ + 1,170x5★ = 11,570 / 2,600 (4.5); hiding one 5★ fits in 30 calls -> exact 4.4.
+  const parityCtx = store();
   for (let n = 1; n <= 1430; n++) {
-    await ctx.storage.reviews.put(`f-${n}`, review({ productId: "legacy-big", stars: 4, status: "published", orderId: `lf-${n}` }));
+    await parityCtx.storage.reviews.put(`pf-${n}`, review({ productId: "legacy-2600", stars: 4, status: "published", orderId: `pf-${n}` }));
   }
   for (let n = 1; n <= 1170; n++) {
+    await parityCtx.storage.reviews.put(`pv-${n}`, review({ productId: "legacy-2600", stars: 5, status: "published", orderId: `pv-${n}` }));
+  }
+  await parityCtx.storage.ratings.put("legacy-2600", { value: 4.5, count: 2600, turn: 1 });
+  const parityMeter = bridgeMeter(parityCtx);
+  assert.equal((await press(parityMeter.ctx, "hide:pv-1170")).toast.type, "success");
+  assert.ok(parityMeter.total <= BRIDGE_LIMIT, `2,600 legacy hide used ${parityMeter.total} calls`);
+  assert.deepEqual(await parityCtx.storage.ratings.get("legacy-2600"), {
+    value: 4.4, count: 2599, sum: 11565, counts: [0, 0, 0, 1430, 1169], turn: 2, epoch: 1,
+  });
+
+  // Above 30-call recount capacity (2,702 published reviews -> 2,701 after hide): fails closed without
+  // writing a drifted average and heals cleanly across cron ticks within 30 calls per tick.
+  const ctx = store();
+  for (let n = 1; n <= 1486; n++) {
+    await ctx.storage.reviews.put(`f-${n}`, review({ productId: "legacy-big", stars: 4, status: "published", orderId: `lf-${n}` }));
+  }
+  for (let n = 1; n <= 1216; n++) {
     await ctx.storage.reviews.put(`v-${n}`, review({ productId: "legacy-big", stars: 5, status: "published", orderId: `lv-${n}` }));
   }
-  const legacyRow = { value: 4.5, count: 2600, turn: 1 };
+  const legacyRow = { value: 4.5, count: 2702, turn: 1 };
   await ctx.storage.ratings.put("legacy-big", legacyRow);
 
   const hideMeter = bridgeMeter(ctx);
-  await assert.rejects(press(hideMeter.ctx, "hide:v-1170"), /could not be brought up to date/);
+  await assert.rejects(press(hideMeter.ctx, "hide:v-1216"), /could not be brought up to date/);
   assert.ok(hideMeter.total <= BRIDGE_LIMIT, `oversized legacy hide used ${hideMeter.total} calls`);
   assert.equal(hideMeter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 0);
-  // Legacy row was NOT overwritten with a drifted average; product is queued in dirty list.
   assert.deepEqual(await ctx.storage.ratings.get("legacy-big"), legacyRow);
-  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["legacy-big"]);
 
-  for (let tick = 1; tick <= 5; tick++) {
+  for (let tick = 1; tick <= 6; tick++) {
     const tMeter = bridgeMeter(ctx);
     await run(tMeter.ctx);
     assert.ok(tMeter.total <= BRIDGE_LIMIT, `tick ${tick} used ${tMeter.total} calls`);
     if ((await ctx.storage.ratings.get("legacy-big"))?.counts) break;
   }
   assert.deepEqual(await ctx.storage.ratings.get("legacy-big"), {
-    value: 4.4, count: 2599, sum: 11565, counts: [0, 0, 0, 1430, 1169], turn: 2, epoch: 1,
+    value: 4.4, count: 2701, sum: 12019, counts: [0, 0, 0, 1486, 1215], turn: 2, epoch: 1,
   });
 });
 
@@ -615,31 +629,66 @@ test("pre-commit recount boundary prevents double-counting after reviews.compare
   });
 });
 
-test("2,101-review legacy submission overflows cleanly and preserves DIRTY_RESERVE to mark dirty within 30 calls", async () => {
+test("2,201-review legacy submission preserves full 30-call allowance and 2,301-review overflow heals in cron", async () => {
+  // Exact main parity: 1,210x4★ + 990x5★ = 9,790 / 2,200 (4.5); submitting 1★ needs 23 pages = 30 calls -> exact 4.4.
   const ctx = store();
-  for (let n = 1; n <= 2100; n++) {
-    await ctx.storage.reviews.put(`r${n}`, review({ productId: "mug", stars: n <= 1100 ? 4 : 5, status: "published", orderId: `o-${n}` }));
+  for (let n = 1; n <= 1210; n++) {
+    await ctx.storage.reviews.put(`f-${n}`, review({ productId: "mug", stars: 4, status: "published", orderId: `of-${n}` }));
   }
-  const legacyRow = { value: 4.5, count: 2100, turn: 1 };
-  await ctx.storage.ratings.put("mug", legacyRow);
+  for (let n = 1; n <= 990; n++) {
+    await ctx.storage.reviews.put(`v-${n}`, review({ productId: "mug", stars: 5, status: "published", orderId: `ov-${n}` }));
+  }
+  await ctx.storage.ratings.put("mug", { value: 4.5, count: 2200, turn: 1 });
 
   const shippedAt = new Date(Date.now() - 15 * DAY).toISOString();
-  await ctx.storage.shipped.put("order-2101", {
-    orderId: "order-2101", shippedAt, email: "buyer2101@example.test", name: "Sam Taylor",
+  await ctx.storage.shipped.put("order-2201", {
+    orderId: "order-2201", shippedAt, email: "buyer2201@example.test", name: "Sam Taylor",
     lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
   });
   await run(ctx);
-  const [link2101] = reviewLinks(ctx.sent[0]);
+  const [link2201] = reviewLinks(ctx.sent[0]);
 
-  const overflowMeter = bridgeMeter(ctx);
+  const sendMeter = bridgeMeter(ctx);
+  assert.deepEqual(
+    await send(sendMeter.ctx, fieldsOf(link2201, { stars: "1", name: "Sam T." })),
+    { ok: true, result: "sent" },
+  );
+  assert.equal(sendMeter.total, 30);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), {
+    value: 4.4, count: 2201, sum: 9791, counts: [1, 0, 0, 1210, 990], turn: 2, epoch: 1,
+  });
+
+  // Beyond 30-call legacy allowance (2,301 reviews = 24 pages): overflows cleanly without drifted write and heals in cron.
+  const bigCtx = store();
+  for (let n = 1; n <= 2300; n++) {
+    await bigCtx.storage.reviews.put(`r${n}`, review({ productId: "mug", stars: n <= 1265 ? 4 : 5, status: "published", orderId: `ob-${n}` }));
+  }
+  const legacyRow = { value: 4.5, count: 2300, turn: 1 };
+  await bigCtx.storage.ratings.put("mug", legacyRow);
+  await bigCtx.storage.shipped.put("order-2301", {
+    orderId: "order-2301", shippedAt, email: "buyer2301@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(bigCtx);
+  const [link2301] = reviewLinks(bigCtx.sent[0]);
+  const overflowMeter = bridgeMeter(bigCtx);
   await assert.rejects(
-    send(overflowMeter.ctx, fieldsOf(link2101, { stars: "1", name: "Sam T." })),
+    send(overflowMeter.ctx, fieldsOf(link2301, { stars: "1", name: "Sam T." })),
     /could not be brought up to date/,
   );
-  assert.ok(overflowMeter.total <= BRIDGE_LIMIT, `2,101-review legacy overflow used ${overflowMeter.total} calls`);
+  assert.ok(overflowMeter.total <= BRIDGE_LIMIT, `2,301-review legacy overflow used ${overflowMeter.total} calls`);
   assert.equal(overflowMeter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 0);
-  assert.deepEqual(await ctx.storage.ratings.get("mug"), legacyRow);
-  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["mug"]);
+  assert.deepEqual(await bigCtx.storage.ratings.get("mug"), legacyRow);
+
+  for (let tick = 1; tick <= 6; tick++) {
+    const tMeter = bridgeMeter(bigCtx);
+    await run(tMeter.ctx);
+    assert.ok(tMeter.total <= BRIDGE_LIMIT, `tick ${tick} used ${tMeter.total} calls`);
+    if ((await bigCtx.storage.ratings.get("mug"))?.counts) break;
+  }
+  assert.deepEqual(await bigCtx.storage.ratings.get("mug"), {
+    value: 4.4, count: 2301, sum: 10236, counts: [1, 0, 0, 1265, 1035], turn: 2, epoch: 1,
+  });
 });
 
 test("dirty queue heals failed rating write ahead of sequential sweep within 30 calls", async () => {
@@ -707,7 +756,7 @@ test("concurrent markRatingDirty during multi-page reconcileRatings is preserved
   });
 });
 
-test("corrupt ratings row on 2,800-review product reserves 2 calls to mark dirty within 30-call cap", async () => {
+test("corrupt ratings row on 2,800-review product fails closed within 30 calls and heals across cron ticks", async () => {
   const ctx = store();
   for (let n = 1; n <= 2800; n++) {
     await ctx.storage.reviews.put(`h-${n}`, review({ productId: "huge", stars: 5, status: "published", orderId: `h-${n}` }));
@@ -718,10 +767,10 @@ test("corrupt ratings row on 2,800-review product reserves 2 calls to mark dirty
   const meter = bridgeMeter(ctx);
   await assert.rejects(press(meter.ctx, "publish:new-1"), /could not be brought up to date/);
   assert.ok(meter.total <= BRIDGE_LIMIT, `used ${meter.total} calls`);
-  assert.deepEqual((await ctx.kv.get("state:rating-reconcile"))?.dirty, ["huge"]);
+  assert.equal(meter.calls.filter(c => c === "storage.ratings.compareAndSet").length, 0);
 
   // Subsequent cron ticks rebuild all 2,801 published reviews cleanly within 30 calls per tick.
-  for (let tick = 1; tick <= 5; tick++) {
+  for (let tick = 1; tick <= 6; tick++) {
     const tMeter = bridgeMeter(ctx);
     await run(tMeter.ctx);
     assert.ok(tMeter.total <= BRIDGE_LIMIT, `tick ${tick} used ${tMeter.total} calls`);

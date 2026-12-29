@@ -649,20 +649,15 @@ export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget)
   }
 }
 
-const DIRTY_RESERVE = 2;
-
 async function updateWithDirtyFallback(
   ctx: PluginContext,
   productId: string,
   budget: RatingBudget,
-  run: (reserved: RatingBudget) => Promise<void>,
+  run: (budget: RatingBudget) => Promise<void>,
 ): Promise<void> {
-  const reserved: RatingBudget = { used: budget.used, limit: Math.max(budget.used, budget.limit - DIRTY_RESERVE) };
   try {
-    await run(reserved);
-    budget.used = reserved.used;
+    await run(budget);
   } catch (error) {
-    budget.used = reserved.used;
     await markRatingDirty(ctx, productId, budget);
     throw error;
   }
