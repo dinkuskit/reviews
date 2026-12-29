@@ -654,9 +654,9 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       if (askedAt < expiresBefore) return false;
       budget.used += 1;
       if (await refunded(ctx, order.orderId)) {
-        // Commerce reported a refund for this order: send no reminder.
+        // Commerce reported a refund after the initial request went out: settle without reminding so the historical asked count stays intact.
         budget.used += 1;
-        await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "refunded" });
+        await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "settled" });
         return false;
       }
       // One read for the whole order. A separate read per product spends Workers Free's 50

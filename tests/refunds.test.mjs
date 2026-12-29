@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { bridgeMeter } from "./request-budget-fixture.mjs";
-import { courier, shopper, store } from "./store.mjs";
+import { courier, review, shopper, staff, store } from "./store.mjs";
 
 const DAY = 86_400_000;
 const SHIPPED_BOOKMARK = "courier:after:dinkus-commerce:order.shipped";
@@ -15,6 +15,7 @@ const deliverRefunded = (ctx, items, after, next) =>
   inbox(ctx, { op: "deliver", from: "dinkus-commerce", topic: "order.refunded", items, after, next });
 
 const run = ctx => plugin.hooks.cron.handler({ name: "review-requests", scheduledAt: new Date().toISOString() }, ctx);
+const admin = (ctx, input = { type: "page_load" }) => plugin.routes.admin.handler(staff(input, 50), ctx);
 const write = (ctx, input) => plugin.routes.write.handler({ input, request: { url: "", method: "POST", headers: {} } }, ctx);
 const send = (ctx, input) => plugin.routes.send.handler({ input, request: { url: "", method: "POST", headers: {} } }, ctx);
 const readPublic = async (ctx, name, url) => {
@@ -207,6 +208,10 @@ test("remindDue suppresses reminders for refunded orders, blocks open 60-day lin
   // Stop link (stop=1) still loads before cron runs.
   assert.deepEqual(await write(ctx, fieldsOf(stopUrl)), { ok: true, state: "stop", store: "Camp Store" });
 
+  // Admin reports 1 buyer asked so far, and that historical count stays 1 after refund + reminder cron.
+  const askedBefore = JSON.stringify(await admin(ctx));
+  assert.match(askedBefore, /1 buyer has been asked so far/);
+
   // Advance askedAt past reminder wait (7 days) and run cron.
   const current = await ctx.storage.shipped.get(shipment.id);
   await ctx.storage.shipped.put(shipment.id, { ...current, askedAt: new Date(Date.now() - 8 * DAY).toISOString() });
@@ -214,18 +219,20 @@ test("remindDue suppresses reminders for refunded orders, blocks open 60-day lin
   await run(metered.ctx);
   assert.ok(metered.total <= 30);
 
-  // No reminder email sent, state transitioned to "refunded".
+  // No reminder email sent, state transitioned to "settled" so cumulative asked count stays 1.
   assert.equal(ctx.sent.length, 1);
-  assert.equal((await ctx.storage.shipped.get(shipment.id)).state, "refunded");
+  assert.equal((await ctx.storage.shipped.get(shipment.id)).state, "settled");
+  const askedAfter = JSON.stringify(await admin(ctx));
+  assert.match(askedAfter, /1 buyer has been asked so far/);
 
-  // Open links still return CLOSED after state transitions to "refunded".
+  // Open links still return CLOSED after state transitions to "settled".
   assert.deepEqual(await write(ctx, fieldsOf(tentLink)), { ok: false, error: { code: "CLOSED" } });
   assert.deepEqual(
     await send(ctx, fieldsOf(tentLink, { stars: "1", body: "Still closed", name: "Sam" })),
     { ok: false, error: { code: "CLOSED" } },
   );
 
-  // Stop link (stop=1) STILL succeeds after state transitioned to "refunded"!
+  // Stop link (stop=1) STILL succeeds after state transitioned to "settled"!
   assert.deepEqual(await write(ctx, fieldsOf(stopUrl)), { ok: true, state: "stop", store: "Camp Store" });
   assert.deepEqual(await send(ctx, fieldsOf(stopUrl)), { ok: true, result: "stopped", store: "Camp Store" });
   assert.deepEqual(await write(ctx, fieldsOf(stopUrl)), { ok: true, state: "stopped", store: "Camp Store" });
@@ -281,7 +288,7 @@ test("remindDue stays inside MAIL_WORK_BUDGET across mixed refunded and failing 
   }
 
   assert.equal(refusedOnce, true);
-  assert.equal((await ctx.storage.shipped.get("rem-ref-1:shipment-1")).state, "refunded");
+  assert.equal((await ctx.storage.shipped.get("rem-ref-1:shipment-1")).state, "settled");
   assert.equal((await ctx.storage.shipped.get("rem-ok-1:shipment-1")).state, "reminded");
   assert.equal((await ctx.storage.shipped.get("rem-fail-1:shipment-1")).state, "reminded");
   assert.equal((await ctx.storage.shipped.get("rem-fail-1:shipment-1")).remindTries, 2);
@@ -320,4 +327,58 @@ test("long orderId accepted by shippedOrder is also accepted by refundedOrder wh
   await run(ctx);
   assert.equal(ctx.sent.length, 0);
   assert.equal((await ctx.storage.shipped.get(shipped.id)).state, "refunded");
+  assert.doesNotMatch(JSON.stringify(await admin(ctx)), /buyer has been asked so far|buyers have been asked so far/);
+});
+
+test("pre-upgrade storage without refunds rows or refunded bookmark loads and works cleanly", async () => {
+  const ctx = store();
+  const now = Date.now();
+  const oldShipped = new Date(now - 20 * DAY).toISOString();
+  const oldAsked = new Date(now - 9 * DAY).toISOString();
+
+  // Seed legacy pre-upgrade state: only order.shipped bookmark, existing shipped states, review, rating, and stop.
+  await ctx.kv.set(SHIPPED_BOOKMARK, "legacy-shipped-cursor");
+  await ctx.kv.set("courier:last-visit", new Date(now).toISOString());
+  await ctx.storage.shipped.put("legacy-waiting:shipment-1", {
+    orderId: "legacy-waiting", shippedAt: oldShipped, email: "wait@example.test", name: "Pat Lee",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: oldShipped,
+  });
+  await ctx.storage.shipped.put("legacy-asked:shipment-1", {
+    orderId: "legacy-asked", shippedAt: oldShipped, email: "asked@example.test", name: "Alex Kim",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "asked", receivedAt: oldShipped,
+    askedAt: oldAsked, key: "cd".repeat(32), tries: 1,
+  });
+  await ctx.storage.shipped.put("legacy-reminded:shipment-1", {
+    orderId: "legacy-reminded", shippedAt: oldShipped, email: "rem@example.test", name: "Jo Fox",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "reminded", receivedAt: oldShipped,
+    askedAt: oldAsked, remindedAt: new Date(now - DAY).toISOString(), key: "ef".repeat(32), tries: 1, remindTries: 1,
+  });
+  await ctx.storage.shipped.put("legacy-settled:shipment-1", {
+    orderId: "legacy-settled", shippedAt: oldShipped, email: "set@example.test", name: "Bo Ray",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "settled", receivedAt: oldShipped,
+    askedAt: oldAsked, key: "12".repeat(32), tries: 1,
+  });
+  await ctx.storage.reviews.put("legacy-rev-1", review({ orderId: "legacy-settled", productId: "mug", stars: 5 }));
+  await ctx.storage.ratings.put("mug", { value: 5, scale_min: 1, scale_max: 5, count: 1 });
+
+  // Courier wants keeps the pre-existing order.shipped bookmark and initializes order.refunded at null.
+  const wants = await inbox(ctx, { op: "wants" });
+  assert.deepEqual(wants.wants, [
+    { from: "dinkus-commerce", topic: "order.shipped", after: "legacy-shipped-cursor", limit: 25 },
+    { from: "dinkus-commerce", topic: "order.refunded", after: null, limit: 25 },
+  ]);
+
+  // Existing admin page sees all 3 historical asked orders (asked + reminded + settled).
+  assert.match(JSON.stringify(await admin(ctx)), /3 buyers have been asked so far/);
+
+  // Refund the legacy asked order, then run cron: legacy waiting order gets emailed (asked -> 4), legacy asked settles without reminder.
+  await deliverRefunded(ctx, [refundedItem({ orderId: "legacy-asked" })], null, "r-legacy");
+  await run(ctx);
+  assert.deepEqual(ctx.sent.map(m => m.to), ["wait@example.test"]);
+  assert.equal((await ctx.storage.shipped.get("legacy-waiting:shipment-1")).state, "asked");
+  assert.equal((await ctx.storage.shipped.get("legacy-asked:shipment-1")).state, "settled");
+  assert.match(JSON.stringify(await admin(ctx)), /4 buyers have been asked so far/);
+
+  // Existing published review & rating remain intact after upgrade.
+  assert.deepEqual((await readPublic(ctx, "rating", "/rating?product=mug")).rating, { value: 5, scale_min: 1, scale_max: 5, count: 1 });
 });
