@@ -1,5 +1,5 @@
 import type { PluginContext } from "emdash/plugin";
-import { aggregate, stars, type Rating } from "./rating.js";
+import { emptyStarCounts, ratingFromCounts, roundRating, SCALE_MAX, SCALE_MIN, stars, type Rating, type StarCounts } from "./rating.js";
 
 /**
  * Review records, kept in the store's own database in this plugin's storage
@@ -119,22 +119,46 @@ export async function countReviews(ctx: PluginContext, status: Status): Promise<
 /**
  * The kept answer for one product. `count` 0 means no published review; the record stays so that
  * every refresh is a conditional write on the one before it. `turn` goes up by one each time,
- * so two answers are never the same bytes.
+ * so two answers are never the same bytes. `counts` holds `[1★..5★]` and `sum` holds the exact
+ * star total; `epoch` increments only on full-scan recounts (`refreshRating` / `reconcileRatings`)
+ * so incremental CAS retries know whether a full recount ran concurrently. Legacy pre-upgrade
+ * rows lack `counts`/`sum`/`epoch` until updated or reconciled.
  */
-interface Kept { value: number; count: number; turn: number }
+interface Kept { value: number; count: number; sum?: number; counts?: StarCounts; turn: number; epoch?: number }
+
+function validCounts(value: unknown, count: number): StarCounts | undefined {
+  if (!Array.isArray(value) || value.length !== SCALE_MAX) return undefined;
+  let total = 0;
+  const out: number[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0) return undefined;
+    total += entry;
+    out.push(entry);
+  }
+  return total === count ? (out as StarCounts) : undefined;
+}
 
 function kept(value: unknown): Kept | null {
-  if (typeof value !== "object" || value === null) return null;
-  const { value: average, count, turn } = value as Record<string, unknown>;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { value: average, count, sum, counts: rawCounts, turn, epoch } = value as Record<string, unknown>;
   if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
-  if (count > 0 && !(typeof average === "number" && average >= 1 && average <= 5)) return null;
-  return { value: count > 0 ? average as number : 0, count, turn: typeof turn === "number" && Number.isInteger(turn) ? turn : 0 };
+  if (count > 0 && !(typeof average === "number" && Number.isFinite(average) && average >= SCALE_MIN && average <= SCALE_MAX)) return null;
+  const parsedTurn = typeof turn === "number" && Number.isInteger(turn) && turn >= 0 ? turn : 0;
+  const parsedEpoch = typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 ? epoch : 0;
+  const parsedCounts = validCounts(rawCounts, count);
+  if (parsedCounts) {
+    const expectedSum = ratingFromCounts(parsedCounts).sum;
+    if (sum === undefined || (typeof sum === "number" && Number.isInteger(sum) && sum === expectedSum)) {
+      return { value: count > 0 ? average as number : 0, count, sum: expectedSum, counts: parsedCounts, turn: parsedTurn, epoch: parsedEpoch };
+    }
+  }
+  return { value: count > 0 ? average as number : 0, count, turn: parsedTurn, epoch: parsedEpoch };
 }
 
 /** A product's rating as last worked out, or null when it has no published review. */
 export async function readRating(ctx: PluginContext, productId: string): Promise<Rating | null> {
   const found = kept(await ratings(ctx).get(productId));
-  return found && found.count > 0 ? { value: found.value, scale_min: 1, scale_max: 5, count: found.count } : null;
+  return found && found.count > 0 ? { value: found.value, scale_min: SCALE_MIN, scale_max: SCALE_MAX, count: found.count } : null;
 }
 
 /** How often a refresh starts again when another one finished first. Bounded to stay inside the 30-call bridge budget. */
@@ -155,6 +179,86 @@ function cursorRejected(error: unknown): boolean {
   return error instanceof Error && error.message.includes("Invalid pagination cursor");
 }
 
+function ratingRecord(counts: StarCounts, turn: number, epoch: number): { rating: Rating | null; next: Kept } {
+  const { value, count, sum } = ratingFromCounts(counts);
+  return {
+    rating: count > 0 ? { value, scale_min: SCALE_MIN, scale_max: SCALE_MAX, count } : null,
+    next: { value, count, sum, counts: [...counts], turn, epoch },
+  };
+}
+
+/**
+ * Incrementally updates a product's rating row (`getVersioned` + `compareAndSet`, 2 bridge calls)
+ * when a review transitions into or out of `published`. Uses the monotonic `epoch` on `Kept` so
+ * CAS retries proceed in O(1) when only incremental deltas competed, and fall back to a bounded
+ * recount only if a full-scan recount ran concurrently. Falls back to `refreshRating` when the
+ * stored row is missing on a decrement, corrupt, or underflows a star bucket.
+ */
+async function applyRatingDelta(
+  ctx: PluginContext,
+  productId: string,
+  starValue: number,
+  delta: 1 | -1,
+  budget: RatingBudget = { used: 0, limit: 30 },
+): Promise<Rating | null> {
+  if (stars(starValue) === null) throw new TypeError("a published review must hold 1 to 5 whole stars");
+  let baseEpoch: number | undefined;
+  for (let attempt = 0; attempt < REFRESH_TRIES; attempt++) {
+    if (budget.used + 2 > budget.limit) break;
+    budget.used += 1;
+    const before = await ratings(ctx).getVersioned(productId);
+    if (!before) {
+      if (delta < 0) return refreshRating(ctx, productId, budget);
+      if (baseEpoch === undefined) {
+        baseEpoch = 0;
+      } else if (baseEpoch > 0) {
+        return refreshRating(ctx, productId, budget);
+      }
+      const counts = emptyStarCounts();
+      counts[starValue - 1] = 1;
+      const { rating, next } = ratingRecord(counts, 1, 0);
+      budget.used += 1;
+      if ((await ratings(ctx).compareAndSet(productId, null, next)).applied) return rating;
+      continue;
+    }
+    const parsed = kept(before.value);
+    if (!parsed) return refreshRating(ctx, productId, budget);
+    const currentEpoch = parsed.epoch ?? 0;
+    if (baseEpoch === undefined) {
+      baseEpoch = currentEpoch;
+    } else if (currentEpoch > baseEpoch) {
+      return refreshRating(ctx, productId, budget);
+    }
+    let next: Kept;
+    if (parsed.counts) {
+      const counts: StarCounts = [...parsed.counts];
+      const updated = counts[starValue - 1]! + delta;
+      if (updated < 0) return refreshRating(ctx, productId, budget);
+      counts[starValue - 1] = updated;
+      next = ratingRecord(counts, parsed.turn + 1, currentEpoch).next;
+    } else if (parsed.count === 0) {
+      if (delta < 0) return refreshRating(ctx, productId, budget);
+      const counts = emptyStarCounts();
+      counts[starValue - 1] = 1;
+      next = ratingRecord(counts, parsed.turn + 1, currentEpoch).next;
+    } else if (parsed.count === 1 && delta < 0) {
+      next = ratingRecord(emptyStarCounts(), parsed.turn + 1, currentEpoch).next;
+    } else {
+      // Pre-upgrade legacy row without 5-star counts: update count/average in O(1) without
+      // fabricating `counts` so background reconciliation upgrades it to exact counts.
+      const nextCount = parsed.count + delta;
+      const approxSum = Math.round(parsed.value * parsed.count) + delta * starValue;
+      const nextSum = Math.max(nextCount, Math.min(nextCount * SCALE_MAX, approxSum));
+      next = { value: roundRating(nextSum, nextCount), count: nextCount, turn: parsed.turn + 1, epoch: currentEpoch };
+    }
+    budget.used += 1;
+    if ((await ratings(ctx).compareAndSet(productId, before.revision, next)).applied) {
+      return next.count > 0 ? { value: next.value, scale_min: SCALE_MIN, scale_max: SCALE_MAX, count: next.count } : null;
+    }
+  }
+  throw new Error(RATING_NOT_SAVED);
+}
+
 /**
  * Works a product's rating out again from every published review of it and keeps the answer,
  * so the storefront reads one small record. Safe to repeat: it always starts from the reviews.
@@ -169,7 +273,7 @@ export async function refreshRating(ctx: PluginContext, productId: string, budge
     if (budget.used + 2 + pages > budget.limit) break;
     budget.used += 1;
     const before = await ratings(ctx).getVersioned(productId);
-    const published: number[] = [];
+    const counts = emptyStarCounts();
     let cursor: string | undefined;
     const seen = new Set<string>();
     let scanned = 0;
@@ -192,18 +296,381 @@ export async function refreshRating(ctx: PluginContext, productId: string, budge
       }
       for (const { data } of page.items) {
         const found = review(data);
-        if (found) published.push(found.stars);
+        if (found) counts[found.stars - 1]! += 1;
       }
       if (page.hasMore && !page.cursor) throw new Error(RATING_NOT_SAVED);
       cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);
     pages = Math.max(1, scanned);
-    const rating = aggregate(published);
-    const next: Kept = { value: rating?.value ?? 0, count: rating?.count ?? 0, turn: (kept(before?.value)?.turn ?? 0) + 1 };
+    const beforeKept = kept(before?.value);
+    const { rating, next } = ratingRecord(counts, (beforeKept?.turn ?? 0) + 1, (beforeKept?.epoch ?? 0) + 1);
     budget.used += 1;
     if ((await ratings(ctx).compareAndSet(productId, before?.revision ?? null, next)).applied) return rating;
   }
   throw new Error(RATING_NOT_SAVED);
+}
+
+const RATING_RECONCILE = "state:rating-reconcile";
+const RECONCILE_RATINGS_PAGE = 20;
+const RECONCILE_REVIEWS_PAGE = 100;
+const RECONCILE_DIRTY_MAX = 50;
+
+type ReconcileSource = "dirty" | "sweep" | "deferred";
+
+interface ReconcileActive {
+  productId: string;
+  source: ReconcileSource;
+  reviewCursor?: string;
+  counts: StarCounts;
+  startRevision: string | null;
+  startTurn: number;
+  startEpoch: number;
+  expected?: Kept;
+}
+
+interface ReconcileState {
+  phase: "ratings" | "reviews";
+  ratingsCursor?: string;
+  ratingsDone?: boolean;
+  reviewsCursor?: string;
+  reviewsDone?: boolean;
+  dirty?: string[];
+  deferred?: string[];
+  queue: string[];
+  active?: ReconcileActive;
+}
+
+function parseIdList(value: unknown, max: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item === "string" && item.length > 0 && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
+}
+
+function parseReconcileActive(value: unknown): ReconcileActive | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  if (typeof row.productId !== "string" || !row.productId) return undefined;
+  if (!Array.isArray(row.counts) || row.counts.length !== SCALE_MAX) return undefined;
+  const counts: number[] = [];
+  for (const entry of row.counts) {
+    if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0) return undefined;
+    counts.push(entry);
+  }
+  const startRevision = typeof row.startRevision === "string" ? row.startRevision : row.startRevision === null ? null : undefined;
+  if (startRevision === undefined) return undefined;
+  const startTurn = typeof row.startTurn === "number" && Number.isInteger(row.startTurn) && row.startTurn >= 0 ? row.startTurn : 0;
+  const startEpoch = typeof row.startEpoch === "number" && Number.isInteger(row.startEpoch) && row.startEpoch >= 0 ? row.startEpoch : 0;
+  const source: ReconcileSource = row.source === "dirty" || row.source === "deferred" ? row.source : "sweep";
+  const expected = row.expected !== undefined ? kept(row.expected) ?? undefined : undefined;
+  return {
+    productId: row.productId,
+    source,
+    ...(typeof row.reviewCursor === "string" && row.reviewCursor ? { reviewCursor: row.reviewCursor } : {}),
+    counts: counts as StarCounts,
+    startRevision,
+    startTurn,
+    startEpoch,
+    ...(expected ? { expected } : {}),
+  };
+}
+
+function parseReconcileState(value: unknown): ReconcileState {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { phase: "ratings", queue: [] };
+  const row = value as Record<string, unknown>;
+  const phase = row.phase === "reviews" ? "reviews" : "ratings";
+  const dirty = parseIdList(row.dirty, RECONCILE_DIRTY_MAX);
+  const deferred = parseIdList(row.deferred, RECONCILE_DIRTY_MAX);
+  const queue = parseIdList(row.queue, RECONCILE_REVIEWS_PAGE);
+  const active = parseReconcileActive(row.active);
+  return {
+    phase,
+    ...(typeof row.ratingsCursor === "string" && row.ratingsCursor ? { ratingsCursor: row.ratingsCursor } : {}),
+    ...(row.ratingsDone === true ? { ratingsDone: true } : {}),
+    ...(typeof row.reviewsCursor === "string" && row.reviewsCursor ? { reviewsCursor: row.reviewsCursor } : {}),
+    ...(row.reviewsDone === true ? { reviewsDone: true } : {}),
+    ...(dirty.length > 0 ? { dirty } : {}),
+    ...(deferred.length > 0 ? { deferred } : {}),
+    queue,
+    ...(active ? { active } : {}),
+  };
+}
+
+function pushBounded(list: string[] | undefined, id: string): string[] {
+  const next = list ? [...list] : [];
+  if (!next.includes(id) && next.length < RECONCILE_DIRTY_MAX) next.push(id);
+  return next;
+}
+
+/**
+ * Best-effort records a product in the bounded priority dirty queue when a rating write fails
+ * after a review write committed, strictly respecting the 30-call bridge budget.
+ */
+async function markRatingDirty(ctx: PluginContext, productId: string, budget: RatingBudget): Promise<void> {
+  if (!productId) return;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (budget.used + 2 > budget.limit) return;
+      budget.used += 1;
+      const stored = await ctx.kv.getVersioned<unknown>(RATING_RECONCILE);
+      const state = parseReconcileState(stored?.value ?? null);
+      const dirty = state.dirty ?? [];
+      if (dirty.includes(productId) || dirty.length >= RECONCILE_DIRTY_MAX) return;
+      state.dirty = [...dirty, productId];
+      budget.used += 1;
+      if ((await ctx.kv.compareAndSet(RATING_RECONCILE, stored?.revision ?? null, state)).applied) return;
+    }
+  } catch {
+    // Best-effort only; never mask the primary rating error.
+  }
+}
+
+function matchesExpected(expected: Kept | undefined, counts: StarCounts, value: number, count: number, sum: number): boolean {
+  if (!expected || !expected.counts) return false;
+  if (expected.count !== count || expected.sum !== sum || expected.value !== value) return false;
+  return expected.counts.every((entry, index) => entry === counts[index]);
+}
+
+/**
+ * Resumable, cursor-based background reconciliation of `ratings` rows (including pre-upgrade
+ * legacy rows lacking 5-star counts and any drifted, corrupt, or missing rows) bounded by `budget`.
+ */
+export async function reconcileRatings(ctx: PluginContext, budget: RatingBudget): Promise<void> {
+  if (budget.used + 3 > budget.limit) return;
+  budget.used += 1;
+  const storedState = await ctx.kv.getVersioned<unknown>(RATING_RECONCILE);
+  const raw = storedState?.value ?? null;
+  let state = parseReconcileState(raw);
+  const expectedRevision = storedState?.revision ?? null;
+  let dirty = false;
+  const seenThisTick = new Set<string>();
+  const drainedDirty = new Set<string>();
+
+  const beginProduct = async (productId: string, source: ReconcileSource): Promise<boolean> => {
+    budget.used += 1;
+    const stored = await ratings(ctx).getVersioned(productId);
+    const current = stored ? kept(stored.value) : null;
+    if (source === "sweep" && state.phase === "reviews" && stored !== null && current?.counts !== undefined) {
+      return false;
+    }
+    state.active = {
+      productId,
+      source,
+      counts: emptyStarCounts(),
+      startRevision: stored?.revision ?? null,
+      startTurn: current?.turn ?? 0,
+      startEpoch: current?.epoch ?? 0,
+      ...(current ? { expected: current } : {}),
+    };
+    return true;
+  };
+
+  while (true) {
+    if (state.active) {
+      if (budget.used + 3 > budget.limit) break;
+      const active = state.active;
+      budget.used += 1;
+      let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
+      try {
+        page = await reviews(ctx).query({
+          where: { productId: active.productId, status: "published" },
+          limit: RECONCILE_REVIEWS_PAGE,
+          ...(active.reviewCursor ? { cursor: active.reviewCursor } : {}),
+        });
+      } catch (error) {
+        if (!cursorRejected(error)) throw error;
+        if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+        delete state.active;
+        dirty = true;
+        if (active.source === "deferred") break;
+        continue;
+      }
+      for (const { data } of page.items) {
+        const found = review(data);
+        if (found) active.counts[found.stars - 1]! += 1;
+      }
+      if (page.hasMore && (!page.cursor || page.cursor === active.reviewCursor)) {
+        if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+        delete state.active;
+        dirty = true;
+        if (active.source === "deferred") break;
+        continue;
+      }
+      if (page.hasMore && page.cursor) {
+        active.reviewCursor = page.cursor;
+        dirty = true;
+        continue;
+      }
+      const { value, count, sum } = ratingFromCounts(active.counts);
+      let conflicted = false;
+      if (!matchesExpected(active.expected, active.counts, value, count, sum) && (active.startRevision !== null || count > 0)) {
+        const next: Kept = {
+          value,
+          count,
+          sum,
+          counts: [...active.counts],
+          turn: active.startTurn + 1,
+          epoch: active.startEpoch + 1,
+        };
+        budget.used += 1;
+        if (!(await ratings(ctx).compareAndSet(active.productId, active.startRevision, next)).applied) {
+          conflicted = true;
+          if (active.source !== "deferred") state.deferred = pushBounded(state.deferred, active.productId);
+        }
+      }
+      delete state.active;
+      dirty = true;
+      if (conflicted && active.source === "deferred") break;
+      continue;
+    }
+
+    if (state.dirty && state.dirty.length > 0) {
+      if (budget.used + 4 > budget.limit) break;
+      const productId = state.dirty.shift()!;
+      if (state.dirty.length === 0) delete state.dirty;
+      seenThisTick.add(productId);
+      drainedDirty.add(productId);
+      await beginProduct(productId, "dirty");
+      dirty = true;
+      continue;
+    }
+
+    if (state.queue.length > 0) {
+      if (budget.used + 4 > budget.limit) break;
+      const productId = state.queue.shift()!;
+      seenThisTick.add(productId);
+      await beginProduct(productId, "sweep");
+      dirty = true;
+      continue;
+    }
+
+    if (state.phase === "ratings") {
+      if (state.ratingsDone) {
+        state.phase = "reviews";
+        delete state.ratingsDone;
+        dirty = true;
+        continue;
+      }
+      if (budget.used + 3 > budget.limit) break;
+      budget.used += 1;
+      let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
+      try {
+        page = await ratings(ctx).query({
+          limit: RECONCILE_RATINGS_PAGE,
+          ...(state.ratingsCursor ? { cursor: state.ratingsCursor } : {}),
+        });
+      } catch (error) {
+        if (!cursorRejected(error)) throw error;
+        delete state.ratingsCursor;
+        dirty = true;
+        break;
+      }
+      for (const { id } of page.items) {
+        if (id && !seenThisTick.has(id)) {
+          seenThisTick.add(id);
+          state.queue.push(id);
+        }
+      }
+      if (page.hasMore && page.cursor && page.cursor !== state.ratingsCursor) {
+        state.ratingsCursor = page.cursor;
+      } else {
+        delete state.ratingsCursor;
+        state.ratingsDone = true;
+      }
+      dirty = true;
+      continue;
+    }
+
+    if (state.reviewsDone) {
+      if (state.deferred && state.deferred.length > 0) {
+        if (budget.used + 4 > budget.limit) break;
+        const productId = state.deferred.shift()!;
+        if (state.deferred.length === 0) delete state.deferred;
+        await beginProduct(productId, "deferred");
+        dirty = true;
+        continue;
+      }
+      state = { phase: "ratings", queue: [], ...(state.dirty?.length ? { dirty: state.dirty } : {}) };
+      if (raw !== null) dirty = true;
+      break;
+    }
+    if (budget.used + 3 > budget.limit) break;
+    budget.used += 1;
+    let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
+    try {
+      page = await reviews(ctx).query({
+        where: { status: "published" },
+        limit: RECONCILE_REVIEWS_PAGE,
+        ...(state.reviewsCursor ? { cursor: state.reviewsCursor } : {}),
+      });
+    } catch (error) {
+      if (!cursorRejected(error)) throw error;
+      delete state.reviewsCursor;
+      dirty = true;
+      break;
+    }
+    for (const { data } of page.items) {
+      const found = review(data);
+      if (found && !seenThisTick.has(found.productId)) {
+        seenThisTick.add(found.productId);
+        state.queue.push(found.productId);
+      }
+    }
+    if (page.hasMore && page.cursor && page.cursor !== state.reviewsCursor) {
+      state.reviewsCursor = page.cursor;
+      dirty = true;
+    } else {
+      delete state.reviewsCursor;
+      if (state.queue.length === 0 && (!state.deferred || state.deferred.length === 0)) {
+        state = { phase: "ratings", queue: [], ...(state.dirty?.length ? { dirty: state.dirty } : {}) };
+        if (raw !== null) dirty = true;
+        break;
+      }
+      state.reviewsDone = true;
+      dirty = true;
+    }
+  }
+
+  const isCleanDefault = state.phase === "ratings" && !state.ratingsDone && !state.ratingsCursor && !state.reviewsDone && !state.reviewsCursor && state.queue.length === 0 && !state.dirty?.length && !state.deferred?.length && !state.active;
+  if (dirty && !(raw === null && isCleanDefault) && budget.used + 1 <= budget.limit) {
+    budget.used += 1;
+    if (!(await ctx.kv.compareAndSet(RATING_RECONCILE, expectedRevision, state)).applied && budget.used + 2 <= budget.limit) {
+      budget.used += 1;
+      const fresh = await ctx.kv.getVersioned<unknown>(RATING_RECONCILE);
+      const freshState = parseReconcileState(fresh?.value ?? null);
+      for (const id of freshState.dirty ?? []) {
+        if (!drainedDirty.has(id)) state.dirty = pushBounded(state.dirty, id);
+      }
+      budget.used += 1;
+      await ctx.kv.compareAndSet(RATING_RECONCILE, fresh?.revision ?? null, state);
+    }
+  }
+}
+
+const DIRTY_RESERVE = 2;
+
+async function updateWithDirtyFallback(
+  ctx: PluginContext,
+  productId: string,
+  budget: RatingBudget,
+  run: (reserved: RatingBudget) => Promise<void>,
+): Promise<void> {
+  const reserved: RatingBudget = { used: budget.used, limit: Math.max(budget.used, budget.limit - DIRTY_RESERVE) };
+  try {
+    await run(reserved);
+    budget.used = reserved.used;
+  } catch (error) {
+    budget.used = reserved.used;
+    await markRatingDirty(ctx, productId, budget);
+    throw error;
+  }
 }
 
 /**
@@ -226,10 +693,19 @@ async function change(ctx: PluginContext, id: string, edit: (current: Review) =>
     budget.used += 1;
     const latest = await readReview(ctx, id);
     if (!latest || latest.status !== next.status) return null;
-    await refreshRating(ctx, latest.productId, budget);
+    await updateWithDirtyFallback(ctx, latest.productId, budget, reserved =>
+      refreshRating(ctx, latest.productId, reserved).then(() => undefined));
     return latest;
   }
-  if (bringRatingUpToDate || !already) await refreshRating(ctx, next.productId, budget);
+  const wasPublished = current.status === "published";
+  const nowPublished = next.status === "published";
+  if (wasPublished !== nowPublished) {
+    await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
+      applyRatingDelta(ctx, next.productId, current.stars, nowPublished ? 1 : -1, reserved).then(() => undefined));
+  } else if (bringRatingUpToDate && already) {
+    await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
+      refreshRating(ctx, next.productId, reserved).then(() => undefined));
+  }
   return next;
 }
 
@@ -261,7 +737,10 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
 export async function addReview(ctx: PluginContext, id: string, next: Review, budget: RatingBudget = { used: 1, limit: 30 }): Promise<boolean> {
   if (!review(next)) throw new TypeError("not a review");
   if (!(await reviews(ctx).compareAndSet(id, null, next)).applied) return false;
-  if (next.status === "published") await refreshRating(ctx, next.productId, budget);
+  if (next.status === "published") {
+    await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
+      applyRatingDelta(ctx, next.productId, next.stars, 1, reserved).then(() => undefined));
+  }
   return true;
 }
 

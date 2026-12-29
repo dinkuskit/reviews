@@ -7,6 +7,26 @@ export const SCALE_MIN = 1;
 export const SCALE_MAX = 5;
 
 export interface Rating { value: number; scale_min: number; scale_max: number; count: number }
+/** Published review counts for [1★, 2★, 3★, 4★, 5★]. */
+export type StarCounts = [number, number, number, number, number];
+
+export const emptyStarCounts = (): StarCounts => [0, 0, 0, 0, 0];
+
+/** One decimal place, rounded half up on the exact sum. */
+export function roundRating(sum: number, count: number): number {
+  return count > 0 ? Math.round((sum * 10) / count) / 10 : 0;
+}
+
+export function ratingFromCounts(counts: StarCounts): { value: number; count: number; sum: number } {
+  let count = 0;
+  let sum = 0;
+  for (let index = 0; index < SCALE_MAX; index++) {
+    const n = counts[index]!;
+    count += n;
+    sum += n * (index + 1);
+  }
+  return { value: roundRating(sum, count), count, sum };
+}
 
 /** A whole number of stars from 1 to 5, or null for anything else. Half stars are not accepted. */
 export function stars(input: unknown): number | null {
