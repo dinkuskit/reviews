@@ -41,6 +41,10 @@
     "stops": {
       "indexes": [],
       "uniqueIndexes": []
+    },
+    "refunds": {
+      "indexes": [],
+      "uniqueIndexes": []
     }
   },
   "admin": {

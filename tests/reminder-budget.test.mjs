@@ -64,7 +64,7 @@ function budget(ctx, limit) {
       ...ctx,
       storage: {
         reviews: wrap(ctx.storage.reviews), ratings: wrap(ctx.storage.ratings),
-        shipped: wrap(ctx.storage.shipped), stops: wrap(ctx.storage.stops),
+        shipped: wrap(ctx.storage.shipped), stops: wrap(ctx.storage.stops), refunds: wrap(ctx.storage.refunds),
       },
     },
     get queries() { return queries; },
@@ -145,9 +145,9 @@ test("the built plugin reminds a 50-product order and the order behind it inside
   const { ctx, large, small } = await dueOrders();
   const watched = budget(ctx, FREE_QUERIES);
   await run(watched.ctx);
-  // The two reminder orders still cost 12 reads/writes in total with the primary queue reads.
+  // The two reminder orders cost 14 reads/writes in total (including the refund check) with the primary queue reads.
   // One additional read per expired queue checks for cleanup work, independent of the line count.
-  assert.equal(watched.queries, 14);
+  assert.equal(watched.queries, 16);
   assert.ok(watched.queries < FREE_QUERIES);
   assert.equal(ctx.sent.length, 2);
   assert.equal(ctx.sent[0].to, "large@example.test");
