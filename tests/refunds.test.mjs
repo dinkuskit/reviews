@@ -327,7 +327,7 @@ test("long orderId accepted by shippedOrder is also accepted by refundedOrder wh
   await run(ctx);
   assert.equal(ctx.sent.length, 0);
   assert.equal((await ctx.storage.shipped.get(shipped.id)).state, "refunded");
-  assert.doesNotMatch(JSON.stringify(await admin(ctx)), /buyer has been asked so far|buyers have been asked so far/);
+  assert.match(JSON.stringify(await admin(ctx)), /0 buyers have been asked so far/);
 });
 
 test("pre-upgrade storage without refunds rows or refunded bookmark loads and works cleanly", async () => {
