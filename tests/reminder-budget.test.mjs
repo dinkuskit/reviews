@@ -145,8 +145,8 @@ test("the built plugin reminds a 50-product order and the order behind it inside
   const watched = budget(ctx, FREE_QUERIES);
   await run(watched.ctx);
   // The two reminder orders cost 14 reads/writes in total (including the refund check) with the primary queue reads.
-  // One additional read per expired queue checks for cleanup work, independent of the line count.
-  assert.equal(watched.queries, 16);
+  // Two reads check expired queues, and two bounded background reconciliation discovery reads use remaining bridge headroom.
+  assert.equal(watched.queries, 18);
   assert.ok(watched.queries < FREE_QUERIES);
   assert.equal(ctx.sent.length, 2);
   assert.equal(ctx.sent[0].to, "large@example.test");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 // The rating rules have no build step of their own: Node runs the TypeScript source directly.
-import { aggregate, stars } from "../src/rating.ts";
+import { aggregate, emptyStarCounts, ratingFromCounts, roundRating, stars } from "../src/rating.ts";
 
 test("only whole stars from 1 to 5 count", () => {
   for (const good of [1, 2, 3, 4, 5]) assert.equal(stars(good), good);
@@ -23,4 +23,13 @@ test("the rating is the average to one decimal place and the number of reviews, 
 test("a star value that could not have been accepted is refused, not averaged in", () => {
   assert.throws(() => aggregate([5, 0]), TypeError);
   assert.throws(() => aggregate([4.5]), TypeError);
+});
+
+test("5-star breakdown counts compute exact sum, count, and rounded rating", () => {
+  assert.deepEqual(emptyStarCounts(), [0, 0, 0, 0, 0]);
+  assert.deepEqual(ratingFromCounts([0, 0, 0, 0, 0]), { value: 0, count: 0, sum: 0 });
+  assert.deepEqual(ratingFromCounts([1, 0, 0, 3, 1]), { value: 3.6, count: 5, sum: 18 });
+  assert.deepEqual(ratingFromCounts([0, 0, 0, 3, 1]), { value: 4.3, count: 4, sum: 17 });
+  assert.equal(roundRating(0, 0), 0);
+  assert.equal(roundRating(17, 4), 4.3);
 });

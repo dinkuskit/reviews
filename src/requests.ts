@@ -1,6 +1,6 @@
 import type { PluginContext } from "emdash/plugin";
 import type { ShippedOrder } from "./inbox.js";
-import { readReviews } from "./reviews.js";
+import { readReviews, reconcileRatings } from "./reviews.js";
 
 /** The store's own page where a buyer writes a review; the store template draws it (see write.ts). */
 export const REVIEW_PAGE = "/review";
@@ -35,6 +35,7 @@ const SCAN_PAGES = 8;
 /** Find eligible rows behind retained TEST rows without spending a call per small page. */
 const SCAN_PAGE_SIZE = 50;
 /** EmDash's default Cloudflare bridge limit is 30 calls; reserve six for settings and notices. */
+const BRIDGE_CAP = 30;
 const MAIL_WORK_BUDGET = 24;
 /** Calls reserved for the reminder walk before `sendDue` fetches additional pages. */
 const REMIND_QUERY_RESERVE = 13;
@@ -355,6 +356,7 @@ interface ReminderProbe {
   pages: StoredPage[];
   due?: boolean;
   hasTests: boolean;
+  settingsUsed: number;
 }
 
 /**
@@ -363,12 +365,16 @@ interface ReminderProbe {
  */
 async function probeReminders(ctx: PluginContext, now: number, budget: QueryBudget, probe: ReminderProbe): Promise<boolean> {
   if (probe.due !== undefined) return probe.due;
-  probe.on ??= await remindersOn(ctx);
+  if (probe.on === undefined) {
+    probe.settingsUsed += 1;
+    probe.on = await remindersOn(ctx);
+  }
   if (!probe.on) {
     probe.due = false;
     return false;
   }
   if (probe.days === undefined) {
+    probe.settingsUsed += 1;
     probe.days = await reminderDays(ctx);
     probe.cutoff = now - probe.days * DAY_MS;
     probe.expiresBefore = probe.cutoff - LATE_DAYS * DAY_MS;
@@ -562,21 +568,30 @@ async function clearToSend(ctx: PluginContext, id: string, revision: string, bef
  * been accepted. What is left of the hour's emails goes to reminders.
  */
 export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<RunResult> {
-  if (!(await requestsOn(ctx))) return { sent: 0, failed: 0, reminded: 0, reason: "off" };
+  if (!(await requestsOn(ctx))) {
+    await reconcileRatings(ctx, { used: 1, limit: BRIDGE_CAP });
+    return { sent: 0, failed: 0, reminded: 0, reason: "off" };
+  }
   const sender = ctx.email;
   // No email sender in the store: nothing is sent and nothing is lost; the owner's page says so.
   await ctx.kv.set(NO_SENDER, !sender);
-  if (!sender) return { sent: 0, failed: 0, reminded: 0, reason: "no-sender" };
+  if (!sender) {
+    await reconcileRatings(ctx, { used: 2, limit: BRIDGE_CAP });
+    return { sent: 0, failed: 0, reminded: 0, reason: "no-sender" };
+  }
   // The links in the email must be whole web addresses; a site that does not know its own address would send dead links.
   const addressed = /^https?:\/\/[^/]/.test(ctx.url("/"));
   await ctx.kv.set(NO_ADDRESS, !addressed);
-  if (!addressed) return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
+  if (!addressed) {
+    await reconcileRatings(ctx, { used: 3, limit: BRIDGE_CAP });
+    return { sent: 0, failed: 0, reminded: 0, reason: "no-address" };
+  }
   const cutoff = now - (await requestDays(ctx)) * DAY_MS;
   const expiresBefore = cutoff - LATE_DAYS * DAY_MS;
   let sent = 0, failed = 0, held = 0, noSender = false;
   const budget: QueryBudget = { used: 0 };
   const seen: string[] = [];
-  const probe: ReminderProbe = { pages: [], hasTests: false };
+  const probe: ReminderProbe = { pages: [], hasTests: false, settingsUsed: 4 };
   const testReserve = () => (seen.length > 0 || probe.hasTests ? CLOSE_ROW_QUERIES : 0);
   const requestCeiling = () => {
     const remindReserve = probe.due === undefined
@@ -681,14 +696,19 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   );
   if (noSender) {
     await skipRetainedTests(ctx, seen, budget);
+    await reconcileRatings(ctx, { used: probe.settingsUsed + budget.used, limit: BRIDGE_CAP });
     return { sent, failed, reminded: 0, reason: "no-sender" };
   }
   const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget, seen.length > 0, probe);
   await skipRetainedTests(ctx, interleave(seen, reminders.seen), budget);
-  if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
+  if (reminders.noSender) {
+    await reconcileRatings(ctx, { used: probe.settingsUsed + budget.used, limit: BRIDGE_CAP });
+    return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
+  }
   const expired: ExpiredQueue[] = [{ field: "shippedAt", before: expiresBefore }];
   if (reminders.expiresBefore !== undefined) expired.push({ field: "askedAt", before: reminders.expiresBefore });
   await closeExpiredMail(ctx, budget, expired);
+  await reconcileRatings(ctx, { used: probe.settingsUsed + budget.used, limit: BRIDGE_CAP });
   return { sent, failed: failed + reminders.failed, reminded: reminders.sent };
 }
 
@@ -712,7 +732,20 @@ async function putBack(ctx: PluginContext, id: string, order: ShippedOrder, budg
 async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean, probe?: ReminderProbe): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[]; expiresBefore?: number }> {
   let sent = 0, failed = 0, held = 0, noSender = false;
   const seen: string[] = [];
-  if (room <= 0 || !(probe?.on ?? await remindersOn(ctx))) return { sent, failed, noSender, seen };
+  if (room <= 0) return { sent, failed, noSender, seen };
+  if (probe) {
+    if (probe.on === undefined) {
+      probe.settingsUsed += 1;
+      probe.on = await remindersOn(ctx);
+    }
+    if (!probe.on) return { sent, failed, noSender, seen };
+    if (probe.days === undefined) {
+      probe.settingsUsed += 1;
+      probe.days = await reminderDays(ctx);
+    }
+  } else if (!(await remindersOn(ctx))) {
+    return { sent, failed, noSender, seen };
+  }
   const days = probe?.days ?? await reminderDays(ctx);
   const cutoff = probe?.cutoff ?? now - days * DAY_MS;
   const expiresBefore = probe?.expiresBefore ?? cutoff - LATE_DAYS * DAY_MS;

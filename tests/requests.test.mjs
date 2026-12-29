@@ -264,7 +264,7 @@ test("a buyer's review is kept once, published at once, and counts in the rating
   assert.match(id, /^[0-9a-f]{32}$/);
   assert.deepEqual({ ...saved.data, createdAt: "" }, { productId: "mug", productName: "Camp <Mug>", stars: 4, body: "Keeps coffee hot.\nGood handle.",
     name: "Verified buyer", status: "published", createdAt: "", orderId: "order-1" });
-  assert.deepEqual(await ctx.storage.ratings.get("mug"), { value: 4, count: 1, turn: 1 });
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), { value: 4, count: 1, sum: 4, counts: [0, 0, 0, 1, 0], turn: 1, epoch: 1 });
   // The same link again changes nothing, whatever it carries.
   assert.deepEqual(await post(ctx, fieldsOf(mug, { stars: "1", body: "Changed my mind" })), { ok: true, result: "done" });
   assert.deepEqual(await get(ctx, mug), { ok: true, state: "done" });

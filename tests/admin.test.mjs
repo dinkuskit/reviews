@@ -144,17 +144,17 @@ test("two moderation presses at once on one product never leave an older rating 
     await ctx.storage.reviews.put("five", review({ stars: 5, status: "pending" }));
     await ctx.storage.reviews.put("one", review({ stars: 1, status: "pending" }));
     for (const [id, status] of Object.entries(start)) if (status !== "pending") await press(ctx, `${status === "published" ? "publish" : "hide"}:${id}`);
-    const query = ctx.storage.reviews.query;
+    const compareAndSet = ctx.storage.ratings.compareAndSet;
     let between = true;
-    ctx.storage.reviews.query = async options => {
-      const page = await query(options);
-      if (between && options?.where?.status === "published" && options.limit === 100) {
+    ctx.storage.ratings.compareAndSet = async (id, expected, data) => {
+      if (between && id === "mug") {
         between = false;
         assert.equal((await press(ctx, second)).toast.type, "success", second);
       }
-      return page;
+      return compareAndSet(id, expected, data);
     };
     assert.equal((await press(ctx, first)).toast.type, "success", first);
+    ctx.storage.ratings.compareAndSet = compareAndSet;
     assert.equal(between, false);
     assert.deepEqual(await ratingOf(ctx), rating, `${first} with ${second} in between`);
   }
