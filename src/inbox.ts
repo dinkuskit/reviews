@@ -115,7 +115,6 @@ export function shippedOrder(item: unknown, now: string): { id: string; order: S
 }
 
 function positiveRefund(value: unknown): boolean {
-  if (value === undefined) return true;
   if (typeof value === "number") return Number.isFinite(value) && value > 0;
   if (!record(value)) return false;
   if (typeof value.minor === "string") return /^-?\d+$/.test(value.minor) && BigInt(value.minor) > 0n;

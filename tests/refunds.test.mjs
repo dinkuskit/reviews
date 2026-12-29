@@ -101,6 +101,7 @@ test("deliver order.refunded ignores TEST and malformed items, is idempotent, an
       refundedItem({ orderId: "batch-0", minor: "2500", totalMinor: "2500" }),
       refundedItem({ orderId: "test-1", test: true }),
       refundedItem({ orderId: "zero-1", minor: "0" }),
+      { id: "bad-missing-refunded", at: new Date().toISOString(), data: { orderId: "missing-refunded-order" } },
       { id: "bad-empty-refund", at: new Date().toISOString(), data: { orderId: "empty-refund-order", refunded: {} } },
       { id: "bad-missing-minor", at: new Date().toISOString(), data: { orderId: "missing-minor-order", refunded: { currency: "USD" } } },
       { id: "bad-no-order", at: new Date().toISOString(), data: { email: "a@example.test" } },
@@ -111,6 +112,7 @@ test("deliver order.refunded ignores TEST and malformed items, is idempotent, an
   assert.equal(await ctx.storage.refunds.count(), 25);
   assert.equal(await ctx.storage.refunds.get("test-1"), null);
   assert.equal(await ctx.storage.refunds.get("zero-1"), null);
+  assert.equal(await ctx.storage.refunds.get("missing-refunded-order"), null);
   assert.equal(await ctx.storage.refunds.get("empty-refund-order"), null);
   assert.equal(await ctx.storage.refunds.get("missing-minor-order"), null);
   assert.equal(await ctx.kv.get(REFUNDED_BOOKMARK), "b-30");
