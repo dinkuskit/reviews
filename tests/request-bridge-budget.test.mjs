@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin from "../dist/plugin.mjs";
-import { courier, store } from "./store.mjs";
-import { bridgeMeter } from "./request-budget-fixture.mjs";
+import { BRIDGE_LIMIT, bridgeMeter, courier, meterPlugin, plugin, store } from "./store.mjs";
 
 const DAY = 86_400_000;
 const run = ctx => plugin.hooks.cron.handler({ name: "review-requests", scheduledAt: new Date().toISOString() }, ctx);
@@ -89,4 +87,59 @@ test("a sender refusal has room for rollback and retries under the same bridge l
   assert.equal(asked.state, "asked");
   assert.equal(asked.tries, 2);
   assert.equal(ctx.sent.filter(message => message.to === email).length, 1);
+});
+
+test("bridge budget meter rejects the 31st bridge call in one invocation and resets between invocations", async () => {
+  const ctx = store();
+  const synthetic = meterPlugin({
+    routes: {
+      probe: {
+        public: false,
+        methods: ["POST"],
+        handler: async ({ input }, mCtx) => {
+          for (let i = 0; i < input.count; i++) await mCtx.kv.get(`k-${i}`);
+          return { ok: true, count: input.count };
+        },
+      },
+    },
+    hooks: {},
+  });
+
+  // 30 calls in one invocation succeeds.
+  assert.deepEqual(await synthetic.routes.probe.handler({ input: { count: BRIDGE_LIMIT } }, ctx), { ok: true, count: BRIDGE_LIMIT });
+
+  // 31st call in a single invocation is rejected.
+  await assert.rejects(
+    synthetic.routes.probe.handler({ input: { count: BRIDGE_LIMIT + 1 } }, ctx),
+    /bridge call 31 exceeded 30: kv\.get/,
+  );
+
+  // Next invocation on the same store resets cleanly to 0 and succeeds with another 30 calls.
+  assert.deepEqual(await synthetic.routes.probe.handler({ input: { count: BRIDGE_LIMIT } }, ctx), { ok: true, count: BRIDGE_LIMIT });
+});
+
+test("outer finally bridge meter fails even when the handler catches the inner overflow error", async () => {
+  const ctx = { ...store(), content: { async list() { return []; } } };
+  const synthetic = meterPlugin({
+    routes: {
+      swallow: {
+        public: false,
+        methods: ["POST"],
+        handler: async (_route, mCtx) => {
+          try {
+            for (let i = 0; i < BRIDGE_LIMIT + 1; i++) await mCtx.content.list();
+          } catch {
+            // Deliberately swallowed inside the handler.
+          }
+          return { ok: true };
+        },
+      },
+    },
+    hooks: {},
+  });
+
+  await assert.rejects(
+    synthetic.routes.swallow.handler({ input: {} }, ctx),
+    /bridge call 31 exceeded 30: content\.list/,
+  );
 });

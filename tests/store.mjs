@@ -1,3 +1,9 @@
+import rawPlugin from "../dist/plugin.mjs";
+import { BRIDGE_LIMIT, bridgeMeter, meterPlugin } from "./request-budget-fixture.mjs";
+
+export { BRIDGE_LIMIT, bridgeMeter, meterPlugin };
+export const plugin = meterPlugin(rawPlugin);
+
 // A stand-in for the store's database with the same promises EmDash's plugin storage makes:
 // filtered, ordered, paged queries and a write that only lands when nobody wrote in between.
 function collection() {

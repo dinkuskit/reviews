@@ -1,8 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
-import { courier, store } from "./store.mjs";
-import { bridgeMeter } from "./request-budget-fixture.mjs";
+import { bridgeMeter, courier, plugin, store } from "./store.mjs";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;

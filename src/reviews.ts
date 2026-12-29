@@ -137,9 +137,11 @@ export async function readRating(ctx: PluginContext, productId: string): Promise
   return found && found.count > 0 ? { value: found.value, scale_min: 1, scale_max: 5, count: found.count } : null;
 }
 
-/** How often a refresh starts again when another one finished first. Each retry means another refresh landed. */
-const REFRESH_TRIES = 8;
+/** How often a refresh starts again when another one finished first. Bounded to stay inside the 30-call bridge budget. */
+const REFRESH_TRIES = 3;
 const RATING_NOT_SAVED = "The product's rating could not be brought up to date; try again.";
+
+export interface RatingBudget { used: number; limit: number }
 
 /** The page token could not be read. The public routes answer 400; the owner's page shows the newest reviews. */
 export class ReviewCursorError extends Error {
@@ -161,12 +163,16 @@ function cursorRejected(error: unknown): boolean {
  * reviews are, and the write only lands on that revision; a refresh that read the reviews before
  * another one's change loses the write and starts again, so an older answer never replaces a newer one.
  */
-export async function refreshRating(ctx: PluginContext, productId: string): Promise<Rating | null> {
+export async function refreshRating(ctx: PluginContext, productId: string, budget: RatingBudget = { used: 0, limit: 30 }): Promise<Rating | null> {
+  let pages = 1;
   for (let attempt = 0; attempt < REFRESH_TRIES; attempt++) {
+    if (budget.used + 2 + pages > budget.limit) break;
+    budget.used += 1;
     const before = await ratings(ctx).getVersioned(productId);
     const published: number[] = [];
     let cursor: string | undefined;
     const seen = new Set<string>();
+    let scanned = 0;
     do {
       // A cursor that comes back, or a further page with no cursor, is not the end of the list.
       // Saving here would store a partial average, and following the same cursor never finishes.
@@ -174,6 +180,9 @@ export async function refreshRating(ctx: PluginContext, productId: string): Prom
         if (seen.has(cursor)) throw new Error(RATING_NOT_SAVED);
         seen.add(cursor);
       }
+      if (budget.used + 2 > budget.limit) throw new Error(RATING_NOT_SAVED);
+      budget.used += 1;
+      scanned += 1;
       let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
       try {
         page = await reviews(ctx).query({ where: { productId, status: "published" }, limit: 100, ...(cursor ? { cursor } : {}) });
@@ -188,8 +197,10 @@ export async function refreshRating(ctx: PluginContext, productId: string): Prom
       if (page.hasMore && !page.cursor) throw new Error(RATING_NOT_SAVED);
       cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);
+    pages = Math.max(1, scanned);
     const rating = aggregate(published);
     const next: Kept = { value: rating?.value ?? 0, count: rating?.count ?? 0, turn: (kept(before?.value)?.turn ?? 0) + 1 };
+    budget.used += 1;
     if ((await ratings(ctx).compareAndSet(productId, before?.revision ?? null, next)).applied) return rating;
   }
   throw new Error(RATING_NOT_SAVED);
@@ -203,19 +214,22 @@ export async function refreshRating(ctx: PluginContext, productId: string): Prom
  * saved, or null when it is gone or just changed.
  */
 async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review, bringRatingUpToDate = false): Promise<Review | null> {
+  const budget: RatingBudget = { used: 1, limit: 30 };
   const stored = await reviews(ctx).getVersioned(id);
   const current = stored ? review(stored.value) : null;
   if (!stored || !current) return null;
   const next = edit(current);
   const already = next.status === current.status;
+  budget.used += 1;
   if (!(await reviews(ctx).compareAndSet(id, stored.revision, next)).applied) {
     if (!bringRatingUpToDate) return null;
+    budget.used += 1;
     const latest = await readReview(ctx, id);
     if (!latest || latest.status !== next.status) return null;
-    await refreshRating(ctx, latest.productId);
+    await refreshRating(ctx, latest.productId, budget);
     return latest;
   }
-  if (bringRatingUpToDate || !already) await refreshRating(ctx, next.productId);
+  if (bringRatingUpToDate || !already) await refreshRating(ctx, next.productId, budget);
   return next;
 }
 
@@ -244,10 +258,10 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
  * Keeps a buyer's new review, once: the write only lands when no review has this id yet.
  * Returns false when one is already there. A published review counts in the rating at once.
  */
-export async function addReview(ctx: PluginContext, id: string, next: Review): Promise<boolean> {
+export async function addReview(ctx: PluginContext, id: string, next: Review, budget: RatingBudget = { used: 1, limit: 30 }): Promise<boolean> {
   if (!review(next)) throw new TypeError("not a review");
   if (!(await reviews(ctx).compareAndSet(id, null, next)).applied) return false;
-  if (next.status === "published") await refreshRating(ctx, next.productId);
+  if (next.status === "published") await refreshRating(ctx, next.productId, budget);
   return true;
 }
 

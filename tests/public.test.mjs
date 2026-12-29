@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
-import { review, shopper, staff, store } from "./store.mjs";
+import { plugin, review, shopper, staff, store } from "./store.mjs";
 
 const { admin } = plugin.routes;
 /** A public route as a caller sees it: the status and the JSON it carries. */

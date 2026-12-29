@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../dist/plugin.mjs";
-import { store } from "./store.mjs";
+import { plugin, store } from "./store.mjs";
 
 const DAY = 86_400_000;
 // Workers Free allows 50 D1 queries in one invocation. Each plugin storage call is one query.
