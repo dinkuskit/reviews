@@ -163,7 +163,7 @@ function cursorRejected(error: unknown): boolean {
  * reviews are, and the write only lands on that revision; a refresh that read the reviews before
  * another one's change loses the write and starts again, so an older answer never replaces a newer one.
  */
-export async function refreshRating(ctx: PluginContext, productId: string, budget: RatingBudget = { used: 0, limit: 27 }): Promise<Rating | null> {
+export async function refreshRating(ctx: PluginContext, productId: string, budget: RatingBudget = { used: 0, limit: 30 }): Promise<Rating | null> {
   let pages = 1;
   for (let attempt = 0; attempt < REFRESH_TRIES; attempt++) {
     if (budget.used + 2 + pages > budget.limit) break;
@@ -214,7 +214,7 @@ export async function refreshRating(ctx: PluginContext, productId: string, budge
  * saved, or null when it is gone or just changed.
  */
 async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review, bringRatingUpToDate = false): Promise<Review | null> {
-  const budget: RatingBudget = { used: 1, limit: 27 };
+  const budget: RatingBudget = { used: 1, limit: 30 };
   const stored = await reviews(ctx).getVersioned(id);
   const current = stored ? review(stored.value) : null;
   if (!stored || !current) return null;
@@ -258,7 +258,7 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
  * Keeps a buyer's new review, once: the write only lands when no review has this id yet.
  * Returns false when one is already there. A published review counts in the rating at once.
  */
-export async function addReview(ctx: PluginContext, id: string, next: Review, budget: RatingBudget = { used: 1, limit: 27 }): Promise<boolean> {
+export async function addReview(ctx: PluginContext, id: string, next: Review, budget: RatingBudget = { used: 1, limit: 30 }): Promise<boolean> {
   if (!review(next)) throw new TypeError("not a review");
   if (!(await reviews(ctx).compareAndSet(id, null, next)).applied) return false;
   if (next.status === "published") await refreshRating(ctx, next.productId, budget);

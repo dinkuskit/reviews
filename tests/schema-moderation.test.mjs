@@ -156,3 +156,62 @@ test("admin page load, save settings, invalid cursor, and contended multi-page r
   assert.ok(sendMeter.total <= 27, `contended multi-page send used ${sendMeter.total} calls`);
   ctx.storage.ratings.compareAndSet = origRatingCas;
 });
+
+test("a 2,001-review submission updates the rating in 28 calls while a 2,301-review overflow throws without a partial average", async () => {
+  const ctx = store();
+  for (let n = 1; n <= 2000; n++) {
+    await ctx.storage.reviews.put(`r${n}`, published(n <= 1100 ? 4 : 5, `o-${n}`));
+  }
+  await ctx.storage.ratings.put("mug", { value: 4.5, count: 2000, turn: 1 });
+
+  const shippedAt = new Date(Date.now() - 15 * 86_400_000).toISOString();
+  await ctx.storage.shipped.put("order-2001", {
+    orderId: "order-2001", shippedAt, email: "buyer2001@example.test", name: "Sam Taylor",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(ctx);
+  const [link2001] = links(ctx.sent[0]);
+
+  const sendMeter = bridgeMeter(ctx);
+  assert.deepEqual(await send(sendMeter.ctx, { ...fieldsOf(link2001), stars: "1", name: "Sam T." }), { ok: true, result: "sent" });
+  assert.equal(sendMeter.calls.filter(call => call === "storage.reviews.query").length, 21);
+  assert.equal(sendMeter.total, 28);
+  assert.deepEqual(await ratingOf(ctx), { value: 4.4, scale_min: 1, scale_max: 5, count: 2001 });
+
+  // Add 299 more published reviews (2,300 total) so the next submission requires 24 pages (31 calls > 30 cap).
+  for (let n = 2002; n <= 2300; n++) {
+    await ctx.storage.reviews.put(`r${n}`, published(5, `o-${n}`));
+  }
+  const beforeOverflow = await ctx.storage.ratings.get("mug");
+  await ctx.storage.shipped.put("order-2301", {
+    orderId: "order-2301", shippedAt, email: "buyer2301@example.test", name: "Alex Rivera",
+    lines: [{ productId: "mug", productName: "Camp Mug" }], state: "waiting", receivedAt: shippedAt,
+  });
+  await run(ctx);
+  const [link2301] = links(ctx.sent[1]);
+
+  const overflowMeter = bridgeMeter(ctx);
+  await assert.rejects(send(overflowMeter.ctx, { ...fieldsOf(link2301), stars: "5", name: "Alex R." }), /could not be brought up to date/);
+  assert.ok(overflowMeter.total <= 30, `overflow send used ${overflowMeter.total} calls`);
+  assert.equal(overflowMeter.calls.filter(call => call === "storage.ratings.compareAndSet").length, 0);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), beforeOverflow);
+
+  // Admin refresh reserves 1 call for its trailing readReview so 2,600 reviews fit in exactly 30 calls.
+  for (let n = 2302; n <= 2600; n++) {
+    await ctx.storage.reviews.put(`r${n}`, published(5, `o-${n}`));
+  }
+  const adminRefreshMeter = bridgeMeter(ctx);
+  const refreshed = await press(adminRefreshMeter.ctx, "refresh:r1");
+  assert.equal(refreshed.toast.type, "success");
+  assert.equal(adminRefreshMeter.total, 30);
+  assert.equal((await ratingOf(ctx)).count, 2600);
+
+  // One more review (2,601 -> 27 pages) overflows admin refresh cleanly without exceeding 30 calls or writing a partial average.
+  await ctx.storage.reviews.put("r2601", published(1, "o-2601"));
+  const beforeAdminOverflow = await ctx.storage.ratings.get("mug");
+  const adminOverflowMeter = bridgeMeter(ctx);
+  await assert.rejects(press(adminOverflowMeter.ctx, "refresh:r1"), /could not be brought up to date/);
+  assert.ok(adminOverflowMeter.total <= 30, `admin refresh overflow used ${adminOverflowMeter.total} calls`);
+  assert.equal(adminOverflowMeter.calls.filter(call => call === "storage.ratings.compareAndSet").length, 0);
+  assert.deepEqual(await ctx.storage.ratings.get("mug"), beforeAdminOverflow);
+});

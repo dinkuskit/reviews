@@ -114,7 +114,8 @@ export async function reviewsAdmin(route: SandboxedRouteContext, ctx: PluginCont
   // After a reload the review may already be hidden, so Hide is not offered; this finishes the job.
   if (verb === "refresh") {
     const id = idOf(input.action_id);
-    const budget = { used: 1, limit: 27 };
+    // Reserve 1 bridge call under the 30-call cap for the trailing readReview below.
+    const budget = { used: 1, limit: 29 };
     const current = await readReview(ctx, id);
     if (!current) return list(ctx, "all", undefined, GONE);
     await refreshRating(ctx, current.productId, budget);
