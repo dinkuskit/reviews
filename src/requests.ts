@@ -37,11 +37,11 @@ const SCAN_PAGE_SIZE = 50;
 /** EmDash's default Cloudflare bridge limit is 30 calls; reserve six for settings and notices. */
 const MAIL_WORK_BUDGET = 24;
 /** Calls reserved for the reminder walk before `sendDue` fetches additional pages. */
-const REMIND_QUERY_RESERVE = 12;
-/** Read, two stop checks, claim, sender, a warning/notice and two rollback calls. */
-const ORDER_REQUEST_CALLS = 8;
+const REMIND_QUERY_RESERVE = 13;
+/** Read, refund check, two stop checks, claim, sender, a warning/notice and two rollback calls. */
+const ORDER_REQUEST_CALLS = 9;
 /** A reminder also reads the order's existing reviews in one call. */
-const ORDER_REMINDER_CALLS = 9;
+const ORDER_REMINDER_CALLS = 10;
 /** Storage queries needed to close a row (`getVersioned` + `compareAndSet`). */
 const CLOSE_ROW_QUERIES = 2;
 /** A request that failed to send this many times is given up on, and the owner's page counts it. */
@@ -68,6 +68,7 @@ interface Collection {
 }
 const shipped = (ctx: PluginContext) => (ctx.storage as unknown as { shipped: Collection }).shipped;
 const stops = (ctx: PluginContext) => (ctx.storage as unknown as { stops: Collection }).stops;
+const refunds = (ctx: PluginContext) => (ctx.storage as unknown as { refunds: Pick<Collection, "get"> }).refunds;
 
 /** Requests are on unless the owner turned them off. */
 export async function requestsOn(ctx: PluginContext): Promise<boolean> {
@@ -98,7 +99,7 @@ export async function saveRequestSettings(ctx: PluginContext, on: boolean, days:
   await ctx.kv.set(REMIND_DAYS, remindDays);
 }
 
-const STATES = new Set(["waiting", "asked", "failed", "missed", "reminded", "settled", "stopped"]);
+const STATES = new Set(["waiting", "asked", "failed", "missed", "reminded", "settled", "stopped", "refunded"]);
 /** The states of an order whose request email went out. */
 const ASKED = new Set(["asked", "reminded", "settled"]);
 
@@ -171,6 +172,11 @@ export async function stopped(ctx: PluginContext, address: string): Promise<bool
 /** Keeps the stop for this address. Pressing twice keeps one record. */
 export async function stop(ctx: PluginContext, address: string, now = Date.now()): Promise<void> {
   await stops(ctx).compareAndSet(await stopIdOf(address), null, { at: new Date(now).toISOString() });
+}
+
+/** Whether Commerce reported a refund for this order. */
+export async function refunded(ctx: PluginContext, orderId: string): Promise<boolean> {
+  return (await refunds(ctx).get(orderId)) !== null;
 }
 
 /**
@@ -524,6 +530,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       if (!(shippedAt <= cutoff)) return true;
       if (shippedAt < expiresBefore) return false;
       budget.used += 1;
+      if (await refunded(ctx, order.orderId)) {
+        // Commerce reported a refund for this order: this order is never asked.
+        budget.used += 1;
+        await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "refunded" });
+        return false;
+      }
+      budget.used += 1;
       if (await stopped(ctx, order.email)) {
         // The buyer stopped review emails from this store: this order is never asked.
         budget.used += 1;
@@ -639,6 +652,13 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
       const askedAt = Date.parse(order.askedAt);
       if (!(askedAt <= cutoff)) return true;
       if (askedAt < expiresBefore) return false;
+      budget.used += 1;
+      if (await refunded(ctx, order.orderId)) {
+        // Commerce reported a refund for this order: send no reminder.
+        budget.used += 1;
+        await shipped(ctx).compareAndSet(id, stored.revision, { ...order, state: "refunded" });
+        return false;
+      }
       // One read for the whole order. A separate read per product spends Workers Free's 50
       // queries on one large order before the reminder is sent, and every later order waits behind it.
       // A buyer who stopped review emails gets no reminder either, and that check still comes first.

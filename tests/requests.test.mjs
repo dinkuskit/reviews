@@ -761,7 +761,7 @@ const hookTimeout = () => bridge("Hook timeout after 5000ms");
 /** A new process over the same stored rows: the plugin keeps nothing in memory. */
 const revive = async ctx => {
   const next = store();
-  for (const name of ["shipped", "reviews", "ratings", "stops"]) {
+  for (const name of ["shipped", "reviews", "ratings", "stops", "refunds"]) {
     for (const [id, stored] of ctx.storage[name].rows) await next.storage[name].put(id, stored.data);
   }
   return next;

@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import type { ShippedOrder } from "./inbox.js";
-import { holds, kept, opens, reviewIdOf, stop, stopped } from "./requests.js";
+import { holds, kept, opens, refunded, reviewIdOf, stop, stopped } from "./requests.js";
 import { addReview, approveFirst, readReview, BODY_MAX, NAME_MAX } from "./reviews.js";
 
 /**
@@ -44,6 +44,7 @@ async function open(ctx: PluginContext, link: Link): Promise<Opened | null> {
   const shipped = (ctx.storage as unknown as { shipped: { get(id: string): Promise<unknown> } }).shipped;
   const order = kept(await shipped.get(link.id));
   if (!order || !(await opens(order, link.secret, Date.now()))) return null;
+  if (await refunded(ctx, order.orderId)) return null;
   const line = order.lines.find(found => found.productId === link.productId);
   if (!line) return null;
   // One review per product per order (reviews-review-content-20261122): the id is made from the pair.

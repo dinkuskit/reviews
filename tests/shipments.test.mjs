@@ -224,6 +224,7 @@ function budget(ctx, limit) {
         ratings: wrap(ctx.storage.ratings, () => { storage += 1; }),
         shipped: wrap(ctx.storage.shipped, () => { storage += 1; }),
         stops: wrap(ctx.storage.stops, () => { storage += 1; }),
+        refunds: wrap(ctx.storage.refunds, () => { storage += 1; }),
       },
     },
     get storage() { return storage; },

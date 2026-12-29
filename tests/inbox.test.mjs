@@ -37,11 +37,18 @@ test("the inbox is private, for the courier alone", async () => {
   }
 });
 
-test("wants names shipped orders from Commerce, from the bookmark, 25 at a time", async () => {
+test("wants names shipped and refunded orders from Commerce, from their bookmarks, 25 at a time", async () => {
   const ctx = store();
-  assert.deepEqual(await call(ctx, { op: "wants" }), { courier: 1, wants: [{ from: "dinkus-commerce", topic: "order.shipped", after: null, limit: 25 }] });
+  assert.deepEqual(await call(ctx, { op: "wants" }), {
+    courier: 1,
+    wants: [
+      { from: "dinkus-commerce", topic: "order.shipped", after: null, limit: 25 },
+      { from: "dinkus-commerce", topic: "order.refunded", after: null, limit: 25 },
+    ],
+  });
   assert.deepEqual(await deliver(ctx, [shipped()], null, "41"), { courier: 1, saved: 1, moved: true });
-  assert.deepEqual((await call(ctx, { op: "wants" })).wants[0].after, "41");
+  assert.equal((await call(ctx, { op: "wants" })).wants[0].after, "41");
+  assert.equal((await call(ctx, { op: "wants" })).wants[1].after, null);
 });
 
 test("a 60-order backlog drains in batches of at most 25, each inside the sandbox's 30 calls", async () => {

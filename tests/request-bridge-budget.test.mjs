@@ -67,7 +67,7 @@ test("a full review-mail tick defers before claiming an email it cannot hand to 
 
 test("a sender refusal has room for rollback and retries under the same bridge limit", async () => {
   const { ctx, buyers } = await scenario();
-  const email = buyers[1].data.email;
+  const email = buyers[0].data.email;
   const send = ctx.email.send;
   let declined = false;
   ctx.email.send = async message => {
@@ -78,14 +78,14 @@ test("a sender refusal has room for rollback and retries under the same bridge l
     await send(message);
   };
   await run(bridgeMeter(ctx).ctx);
-  const waiting = await ctx.storage.shipped.get("buyer-1");
+  const waiting = await ctx.storage.shipped.get("buyer-0");
   assert.equal(declined, true);
   assert.equal(waiting.state, "waiting");
   assert.equal(waiting.tries, 1);
   assert.equal(waiting.key, undefined);
   assert.equal(ctx.sent.some(message => message.to === email), false);
   await run(bridgeMeter(ctx).ctx);
-  const asked = await ctx.storage.shipped.get("buyer-1");
+  const asked = await ctx.storage.shipped.get("buyer-0");
   assert.equal(asked.state, "asked");
   assert.equal(asked.tries, 2);
   assert.equal(ctx.sent.filter(message => message.to === email).length, 1);
