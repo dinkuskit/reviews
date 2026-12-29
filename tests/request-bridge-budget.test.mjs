@@ -75,6 +75,11 @@ test("a sender refusal has room for rollback and retries under the same bridge l
     }
     await send(message);
   };
+  // Tick 1 prioritizes the due reminder without starving it behind the page-0 request backlog.
+  await run(bridgeMeter(ctx).ctx);
+  assert.equal(declined, false);
+  assert.equal(ctx.sent.filter(message => message.subject.startsWith("A reminder:")).length, 1);
+  // Tick 2 reaches buyer-0, refuses once, and rolls back cleanly inside the 30-call budget.
   await run(bridgeMeter(ctx).ctx);
   const waiting = await ctx.storage.shipped.get("buyer-0");
   assert.equal(declined, true);
@@ -82,6 +87,7 @@ test("a sender refusal has room for rollback and retries under the same bridge l
   assert.equal(waiting.tries, 1);
   assert.equal(waiting.key, undefined);
   assert.equal(ctx.sent.some(message => message.to === email), false);
+  // Tick 3 retries buyer-0 and sends its request email.
   await run(bridgeMeter(ctx).ctx);
   const asked = await ctx.storage.shipped.get("buyer-0");
   assert.equal(asked.state, "asked");

@@ -497,8 +497,8 @@ test("205 waiting and 205 asked TEST rows drain together inside Workers Free's 5
   assert.equal(waitSkipped, PAST_CAP);
   assert.equal(askSkipped, PAST_CAP);
   assert.deepEqual(ctx.sent.map(message => ({ to: message.to, subject: message.subject })), [
-    { to: "buyer-wait@example.test", subject: "How was your order from Camp Store?" },
     { to: "buyer-ask@example.test", subject: "A reminder: how was your order from Camp Store?" },
+    { to: "buyer-wait@example.test", subject: "How was your order from Camp Store?" },
   ]);
 });
 

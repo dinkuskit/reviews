@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { plugin, store } from "./store.mjs";
+import { BRIDGE_LIMIT, bridgeMeter, plugin, store } from "./store.mjs";
 
 const DAY = 86_400_000;
 // Workers Free allows 50 D1 queries in one invocation. Each plugin storage call is one query.
@@ -172,4 +172,150 @@ test("the built plugin reminds a 50-product order and the order behind it inside
   assert.equal(ctx.sent.length, 2);
   assert.equal((await ctx.storage.shipped.get("large")).state, "reminded");
   assert.equal((await ctx.storage.shipped.get("small")).state, "reminded");
+});
+
+const putWaiting = (ctx, id, shippedAt, over = {}) => ctx.storage.shipped.put(id, {
+  orderId: `order-${id}`,
+  shippedAt: new Date(shippedAt).toISOString(),
+  email: `${id}@example.test`,
+  name: "Sam Taylor",
+  lines: [{ productId: "mug", productName: "Camp Mug" }],
+  state: "waiting",
+  receivedAt: new Date(shippedAt).toISOString(),
+  ...over,
+});
+
+const putAsked = (ctx, id, askedAt, over = {}) => ctx.storage.shipped.put(id, {
+  orderId: `order-${id}`,
+  shippedAt: new Date(askedAt - 14 * DAY).toISOString(),
+  email: `${id}@example.test`,
+  name: "Sam Taylor",
+  lines: [{ productId: "mug", productName: "Camp Mug" }],
+  state: "asked",
+  receivedAt: new Date(askedAt - 14 * DAY).toISOString(),
+  askedAt: new Date(askedAt).toISOString(),
+  key: "ab".repeat(32),
+  tries: 1,
+  ...over,
+});
+
+test("page 0 request backlog enforces REMIND_QUERY_RESERVE so due reminders are never starved", async () => {
+  const ctx = store();
+  const now = Date.now();
+  // 20 due initial requests fit on page 0 (SCAN_PAGE_SIZE = 50), alongside 3 due reminders.
+  for (let i = 0; i < 20; i++) {
+    await putWaiting(ctx, `wait-${String(i).padStart(2, "0")}`, now - (20 - i) * 60_000 - 15 * DAY);
+  }
+  for (let i = 0; i < 3; i++) {
+    await putAsked(ctx, `ask-${i}`, now - (3 - i) * 60_000 - 8 * DAY);
+  }
+
+  for (let tick = 1; tick <= 3; tick++) {
+    const meter = bridgeMeter(ctx);
+    await run(meter.ctx);
+    assert.ok(meter.total <= BRIDGE_LIMIT, `tick ${tick} used ${meter.total} bridge calls`);
+    const requestsSent = ctx.sent.filter(m => !m.subject.startsWith("A reminder:")).length;
+    const remindersSent = ctx.sent.filter(m => m.subject.startsWith("A reminder:")).length;
+    assert.equal(requestsSent, tick, `tick ${tick} admitted expected initial requests without starving reminders`);
+    assert.equal(remindersSent, tick, `tick ${tick} sent 1 due reminder instead of being starved`);
+  }
+
+  // Once all 3 due reminders are sent, initial requests accelerate using the full budget.
+  const tick4Meter = bridgeMeter(ctx);
+  await run(tick4Meter.ctx);
+  assert.ok(tick4Meter.total <= BRIDGE_LIMIT, `tick 4 used ${tick4Meter.total} bridge calls`);
+  assert.equal(ctx.sent.filter(m => !m.subject.startsWith("A reminder:")).length, 6);
+});
+
+test("without due reminders or with headroom, initial requests make full forward progress under 30 bridge calls", async () => {
+  // Case A: empty asked queue -> 3 requests on tick 1 and all 10 drained in 4 ticks.
+  const noReminders = store();
+  const now = Date.now();
+  for (let i = 0; i < 10; i++) {
+    await putWaiting(noReminders, `w-${i}`, now - (10 - i) * 60_000 - 15 * DAY);
+  }
+  const tick1 = bridgeMeter(noReminders);
+  await run(tick1.ctx);
+  assert.ok(tick1.total <= BRIDGE_LIMIT);
+  assert.equal(noReminders.sent.length, 3);
+  for (let tick = 2; tick <= 4; tick++) {
+    const meter = bridgeMeter(noReminders);
+    await run(meter.ctx);
+    assert.ok(meter.total <= BRIDGE_LIMIT);
+  }
+  assert.equal(noReminders.sent.length, 10);
+
+  // Case B: asked rows exist on page 0 but are still inside their 7-day wait -> full request progress.
+  const futureReminders = store();
+  for (let i = 0; i < 6; i++) {
+    await putWaiting(futureReminders, `fw-${i}`, now - (6 - i) * 60_000 - 15 * DAY);
+  }
+  await putAsked(futureReminders, "future-ask", now - 2 * DAY);
+  const fTick1 = bridgeMeter(futureReminders);
+  await run(fTick1.ctx);
+  assert.ok(fTick1.total <= BRIDGE_LIMIT);
+  assert.equal(futureReminders.sent.length, 3);
+  assert.equal(futureReminders.sent.some(m => m.subject.startsWith("A reminder:")), false);
+
+  // Case C: plenty of headroom (1 due request + 1 due reminder) -> both send in one tick.
+  const headroom = store();
+  await putWaiting(headroom, "one-wait", now - 15 * DAY);
+  await putAsked(headroom, "one-ask", now - 8 * DAY);
+  const hMeter = bridgeMeter(headroom);
+  await run(hMeter.ctx);
+  assert.ok(hMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(
+    headroom.sent.map(m => m.to),
+    ["one-wait@example.test", "one-ask@example.test"],
+  );
+});
+
+test("page-0 reserve preserves empty queues, partial pages, expired requests, and sender retries", async () => {
+  // Empty queues stay quiet well within the bridge cap.
+  const empty = store();
+  const emptyMeter = bridgeMeter(empty);
+  await run(emptyMeter.ctx);
+  assert.ok(emptyMeter.total <= BRIDGE_LIMIT);
+  assert.equal(empty.sent.length, 0);
+
+  // Partial page with expired waiting row + due waiting row + due reminder.
+  const partial = store();
+  const now = Date.now();
+  await putWaiting(partial, "expired-wait", now - 50 * DAY);
+  await putWaiting(partial, "due-wait", now - 15 * DAY);
+  await putAsked(partial, "due-ask", now - 8 * DAY);
+  const pMeter = bridgeMeter(partial);
+  await run(pMeter.ctx);
+  assert.ok(pMeter.total <= BRIDGE_LIMIT);
+  assert.deepEqual(partial.sent.map(m => m.to), ["due-wait@example.test", "due-ask@example.test"]);
+  assert.equal((await partial.storage.shipped.get("expired-wait")).state, "missed");
+
+  // Retry on page 0: first request fails handover and rolls back, yet due reminder still sends in tick 1.
+  const retry = store();
+  await putWaiting(retry, "retry-wait", now - 16 * DAY);
+  await putWaiting(retry, "queued-wait", now - 15 * DAY);
+  await putAsked(retry, "due-remind", now - 8 * DAY);
+  const realSend = retry.email.send;
+  let refusedOnce = false;
+  retry.email.send = async message => {
+    if (message.to === "retry-wait@example.test" && !refusedOnce) {
+      refusedOnce = true;
+      throw new Error("SMTP refused the message");
+    }
+    await realSend(message);
+  };
+  const rTick1 = bridgeMeter(retry);
+  await run(rTick1.ctx);
+  assert.ok(rTick1.total <= BRIDGE_LIMIT);
+  assert.equal(refusedOnce, true);
+  assert.equal((await retry.storage.shipped.get("retry-wait")).state, "waiting");
+  assert.equal((await retry.storage.shipped.get("retry-wait")).tries, 1);
+  assert.deepEqual(retry.sent.map(m => m.to), ["due-remind@example.test"]);
+
+  const rTick2 = bridgeMeter(retry);
+  await run(rTick2.ctx);
+  assert.ok(rTick2.total <= BRIDGE_LIMIT);
+  assert.equal((await retry.storage.shipped.get("retry-wait")).state, "asked");
+  assert.equal((await retry.storage.shipped.get("retry-wait")).tries, 2);
+  assert.deepEqual(retry.sent.map(m => m.to), ["due-remind@example.test", "retry-wait@example.test", "queued-wait@example.test"]);
 });
