@@ -323,13 +323,21 @@ async function walkPages(
   load: (cursor?: string) => Promise<StoredPage>,
   visit: (id: string, data: unknown) => Promise<boolean>,
   budget: QueryBudget,
-  walkCeiling: number,
+  walkCeiling: number | (() => number),
+  prefetched?: readonly StoredPage[],
 ): Promise<void> {
   let cursor: string | undefined;
   for (let page = 0; page < SCAN_PAGES; page++) {
-    if (page > 0 && budget.used >= walkCeiling) return;
-    budget.used += 1;
-    const found = await load(cursor);
+    const cached = prefetched?.[page];
+    let found: StoredPage;
+    if (cached) {
+      found = cached;
+    } else {
+      const ceiling = typeof walkCeiling === "function" ? walkCeiling() : walkCeiling;
+      if (page > 0 && budget.used >= ceiling) return;
+      budget.used += 1;
+      found = await load(cursor);
+    }
     let stop = false;
     for (const { id, data } of found.items) {
       if (await visit(id, data)) { stop = true; break; }
@@ -337,6 +345,75 @@ async function walkPages(
     if (stop || found.items.length === 0 || !found.hasMore || !found.cursor || found.cursor === cursor) return;
     cursor = found.cursor;
   }
+}
+
+interface ReminderProbe {
+  on?: boolean;
+  days?: number;
+  cutoff?: number;
+  expiresBefore?: number;
+  pages: StoredPage[];
+  due?: boolean;
+  hasTests: boolean;
+}
+
+/**
+ * Checks whether any non-TEST reminder is due inside `remindDue`'s scan window, caching both
+ * settings and fetched pages so `remindDue` reuses them without extra bridge calls.
+ */
+async function probeReminders(ctx: PluginContext, now: number, budget: QueryBudget, probe: ReminderProbe): Promise<boolean> {
+  if (probe.due !== undefined) return probe.due;
+  probe.on ??= await remindersOn(ctx);
+  if (!probe.on) {
+    probe.due = false;
+    return false;
+  }
+  if (probe.days === undefined) {
+    probe.days = await reminderDays(ctx);
+    probe.cutoff = now - probe.days * DAY_MS;
+    probe.expiresBefore = probe.cutoff - LATE_DAYS * DAY_MS;
+  }
+  const cutoff = probe.cutoff!;
+  const expiresBefore = probe.expiresBefore!;
+  let cursor: string | undefined;
+  for (let page = 0; page < SCAN_PAGES; page++) {
+    if (page > 0 && budget.used >= MAIL_WORK_BUDGET - CLOSE_ROW_QUERIES) {
+      probe.due = false;
+      return false;
+    }
+    if (budget.used >= MAIL_WORK_BUDGET) {
+      probe.due = false;
+      return false;
+    }
+    budget.used += 1;
+    const found = await shipped(ctx).query({
+      where: { state: "asked", askedAt: { gte: new Date(expiresBefore).toISOString() } },
+      orderBy: { askedAt: "asc" },
+      limit: SCAN_PAGE_SIZE,
+      ...(cursor ? { cursor } : {}),
+    });
+    probe.pages.push(found);
+    for (const { data } of found.items) {
+      if (retainedTest(data)) {
+        probe.hasTests = true;
+        continue;
+      }
+      const order = kept(data);
+      if (!order || order.state !== "asked" || !order.askedAt) continue;
+      const askedAt = Date.parse(order.askedAt);
+      if (askedAt < expiresBefore) continue;
+      // Oldest first: once a non-TEST order is still inside its wait, no later row is due.
+      probe.due = askedAt <= cutoff;
+      return probe.due;
+    }
+    if (found.items.length === 0 || !found.hasMore || !found.cursor || found.cursor === cursor) {
+      probe.due = false;
+      return false;
+    }
+    cursor = found.cursor;
+  }
+  probe.due = false;
+  return false;
 }
 
 const UNCLEAR_NAMES = new Set(["AbortError", "HookTimeoutError", "TimeoutError"]);
@@ -499,6 +576,16 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
   let sent = 0, failed = 0, held = 0, noSender = false;
   const budget: QueryBudget = { used: 0 };
   const seen: string[] = [];
+  const probe: ReminderProbe = { pages: [], hasTests: false };
+  const testReserve = () => (seen.length > 0 || probe.hasTests ? CLOSE_ROW_QUERIES : 0);
+  const requestCeiling = () => {
+    const remindReserve = probe.due === undefined
+      ? REMIND_QUERY_RESERVE
+      : probe.due
+        ? ORDER_REMINDER_CALLS
+        : 0;
+    return MAIL_WORK_BUDGET - remindReserve - testReserve();
+  };
   await walkPages(
     cursor => shipped(ctx).query({
       // Courier normalizes shippedAt to ISO, so this range keeps the same inclusive cutoff as Date.parse.
@@ -513,10 +600,14 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
         seen.push(id);
         return false;
       }
-      // Reserve the full worst-case query cost of this order, plus Page 0 of `remindDue` and at
-      // least one deferred TEST skip when TEST rows were seen, so an order is never half-claimed.
-      const reserve = 1 + (seen.length > 0 ? CLOSE_ROW_QUERIES : 0);
-      if (budget.used + ORDER_REQUEST_CALLS + reserve > MAIL_WORK_BUDGET) return true;
+      const preview = kept(data);
+      if (preview && !(Date.parse(preview.shippedAt) <= cutoff)) return true;
+      // Enforce REMIND_QUERY_RESERVE on page 0 as well as later pages before admitting a request
+      // that would enter the reminder reserve; probe reminders lazily so non-due ticks keep moving.
+      if (probe.due === undefined && budget.used + ORDER_REQUEST_CALLS > requestCeiling()) {
+        await probeReminders(ctx, now, budget, probe);
+      }
+      if (budget.used + ORDER_REQUEST_CALLS > requestCeiling()) return true;
       budget.used += 1;
       const stored = await shipped(ctx).getVersioned(id);
       if (stored && retainedTest(stored.value)) {
@@ -586,13 +677,13 @@ export async function sendDue(ctx: PluginContext, now = Date.now()): Promise<Run
       return sent + failed + held >= RUN_MAX;
     },
     budget,
-    MAIL_WORK_BUDGET - REMIND_QUERY_RESERVE,
+    requestCeiling,
   );
   if (noSender) {
     await skipRetainedTests(ctx, seen, budget);
     return { sent, failed, reminded: 0, reason: "no-sender" };
   }
-  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget, seen.length > 0);
+  const reminders = await remindDue(ctx, sender, now, RUN_MAX - sent - failed - held, budget, seen.length > 0, probe);
   await skipRetainedTests(ctx, interleave(seen, reminders.seen), budget);
   if (reminders.noSender) return { sent, failed: failed + reminders.failed, reminded: reminders.sent, reason: "no-sender" };
   const expired: ExpiredQueue[] = [{ field: "shippedAt", before: expiresBefore }];
@@ -618,12 +709,13 @@ async function putBack(ctx: PluginContext, id: string, order: ShippedOrder, budg
  * A refusal puts it back, including one that quotes the recipient and one from a connection that
  * never opened. A timeout after the connection, an abort, or no refusal leaves the reminder's links in place.
  */
-async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[]; expiresBefore?: number }> {
+async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["email"]>, now: number, room: number, budget: QueryBudget, hasWaitingTests: boolean, probe?: ReminderProbe): Promise<{ sent: number; failed: number; noSender: boolean; seen: string[]; expiresBefore?: number }> {
   let sent = 0, failed = 0, held = 0, noSender = false;
   const seen: string[] = [];
-  if (room <= 0 || !(await remindersOn(ctx))) return { sent, failed, noSender, seen };
-  const cutoff = now - (await reminderDays(ctx)) * DAY_MS;
-  const expiresBefore = cutoff - LATE_DAYS * DAY_MS;
+  if (room <= 0 || !(probe?.on ?? await remindersOn(ctx))) return { sent, failed, noSender, seen };
+  const days = probe?.days ?? await reminderDays(ctx);
+  const cutoff = probe?.cutoff ?? now - days * DAY_MS;
+  const expiresBefore = probe?.expiresBefore ?? cutoff - LATE_DAYS * DAY_MS;
   await walkPages(
     cursor => shipped(ctx).query({
       where: { state: "asked", askedAt: { gte: new Date(expiresBefore).toISOString() } },
@@ -637,6 +729,8 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
         seen.push(id);
         return false;
       }
+      const preview = kept(data);
+      if (preview && preview.askedAt && !(Date.parse(preview.askedAt) <= cutoff)) return true;
       // Reserve the full worst-case query cost of this reminder, plus at least one deferred TEST
       // skip when TEST rows were seen, so an order is never half-claimed or stranded.
       const reserve = hasWaitingTests || seen.length > 0 ? CLOSE_ROW_QUERIES : 0;
@@ -715,6 +809,7 @@ async function remindDue(ctx: PluginContext, sender: NonNullable<PluginContext["
     },
     budget,
     MAIL_WORK_BUDGET - CLOSE_ROW_QUERIES,
+    probe?.pages,
   );
   return { sent, failed, noSender, seen, expiresBefore };
 }
