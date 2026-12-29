@@ -109,7 +109,7 @@ test("the owner sets the wait and can turn requests off", async () => {
   assert.match(await page(ctx), /1 buyer has been asked so far\./);
 });
 
-test("a store with no email sender sends nothing, loses nothing, and the page says so", async () => {
+test("requests wait for an email sender without using a try", async () => {
   const ctx = store();
   const sender = ctx.email;
   ctx.email = undefined;
@@ -138,6 +138,33 @@ test("a site that does not know its own address sends nothing, because the links
   await run(ctx);
   assert.equal(ctx.sent.length, 1);
   assert.doesNotMatch(await page(ctx), /waiting for your site's address/);
+});
+
+test("setup notices explain the hourly check and cutoff without denying earlier requests", async () => {
+  for (const missing of ["email", "url"]) {
+    const ctx = store();
+    await put(ctx, "first", order(20));
+    await run(ctx);
+    const restore = ctx[missing];
+    ctx[missing] = missing === "email" ? undefined : path => path;
+    await put(ctx, "waiting", order(43, { orderId: "order-2" }));
+    await run(ctx);
+    const waiting = await row(ctx, "waiting");
+    assert.equal(waiting.state, "waiting");
+    assert.equal(waiting.tries ?? 0, 0);
+    const text = await page(ctx);
+    assert.match(text, /1 buyer has been asked so far/);
+    assert.match(text, /hourly/);
+    assert.match(text, /more than 30 days overdue/);
+    assert.doesNotMatch(text, /no review request has been sent|within an hour|none is lost/);
+
+    // The 14-day wait has now passed by 31 days. Restoring setup cannot revive this request.
+    await put(ctx, "waiting", { ...waiting, shippedAt: new Date(Date.now() - 45 * DAY).toISOString() });
+    ctx[missing] = restore;
+    await run(ctx);
+    assert.equal((await row(ctx, "waiting")).state, "missed");
+    assert.equal(ctx.sent.length, 1);
+  }
 });
 
 test("a request that cannot be handed over waits and is tried 3 times, then given up on", async () => {

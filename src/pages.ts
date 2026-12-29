@@ -1,6 +1,6 @@
 import type { Block, BlockResponse } from "@emdash-cms/blocks/server";
 import type { CourierState } from "./inbox.js";
-import { DAYS_MAX, LINK_DAYS, REMIND_DAYS_MAX, type RequestState } from "./requests.js";
+import { DAYS_MAX, LATE_DAYS, LINK_DAYS, REMIND_DAYS_MAX, type RequestState } from "./requests.js";
 import { REPLY_MAX, type Listed, type Review, type Status } from "./reviews.js";
 
 /** The owner's Reviews pages, drawn fresh from the store's own records on every click. */
@@ -50,16 +50,18 @@ function courierBlock({ state, lastVisit, waiting }: CourierState): Block {
 
 const count = (many: number, one: string, other: string) => `${many} ${many === 1 ? one : other}`;
 
-/** Says what review requests are doing, and the one thing that stops them: a store with no email sender. */
+const recovery = `After setup, Reviews checks the queue hourly. Requests and reminders more than ${LATE_DAYS} days overdue are skipped.`;
+
+/** Says what review requests are doing and what the owner needs to set up. */
 function requestBlocks({ on, days, remind, remindDays, noSender, noAddress, asked, reminded, failed, stopped }: RequestState): Block[] {
   const blocks: Block[] = [];
   if (on && noSender) {
     blocks.push({ type: "banner", variant: "alert", title: "Review requests are waiting for an email sender",
-      description: "Your store has no email sender set up, so no review request has been sent. Set one up in your site's email settings. Requests go out within an hour of that, and none is lost." });
+      description: `Set up a sender in Settings → Email. ${recovery}` });
   }
   if (on && !noSender && noAddress) {
     blocks.push({ type: "banner", variant: "alert", title: "Review requests are waiting for your site's address",
-      description: "Your site does not know its own web address, so the links in a review request would not open. Set the site's address in your site settings. Requests go out within an hour of that, and none is lost." });
+      description: `Set your site's web address in site settings so review links work. ${recovery}` });
   }
   const sent = `${count(asked, "buyer has", "buyers have")} been asked so far${reminded > 0 ? `, and ${count(reminded, "was", "were")} reminded` : ""}.`;
   const again = remind
