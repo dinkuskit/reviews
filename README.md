@@ -16,8 +16,9 @@ shipped orders, [Courier](https://github.com/dinkuskit/courier) to deliver
 those events and an email sender in **Settings → Email**.
 
 Install **DinkusKit Reviews** (`dinkus-reviews`) from the EmDash Registry.
-Open **Reviews** to see whether Courier has visited. A visit confirms the
-connection. Delivery to a buyer also requires an eligible shipment.
+Open **Reviews** to see whether Courier has visited. A visit alone doesn’t
+confirm that refund notices are arriving. To [stop requests after a refund](https://github.com/dinkuskit/reviews/blob/main/docs/integration.md#refunds),
+use Commerce 0.10.0 or later and a Reviews build that listens for `order.refunded`.
 
 ## What buyers see
 

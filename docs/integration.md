@@ -53,11 +53,32 @@ A missing or false `test` field means a regular shipment. Reviews acknowledges
 `test: true` to advance the bookmark without storing the shipment. Even a
 previously stored TEST record cannot trigger an email or publish a review.
 
+## Refunds
+
+When [Courier tells Reviews about a refund](../src/inbox.ts), Reviews skips
+any pending request or reminder and closes review links for **every product
+in that order**. Even a partial refund counts: Commerce reports the amount
+refunded for the order, not which products it covers. Stop links still work.
+Published reviews keep their stars and verified buyer status.
+
+Check both plugins if a refunded buyer gets a request:
+
+- Commerce 0.9.0 reports shipments but not refunds. Courier can report
+  `UNKNOWN_TOPIC` for `order.refunded` even when **Reviews** shows a recent
+  visit. Use Commerce 0.10.0 or later for refunds.
+- The Reviews build must also [listen for `order.refunded`](https://github.com/dinkuskit/reviews/pull/43).
+  Check for the `refunds` collection in the installed plugin’s manifest.
+  The two topics have separate bookmarks, so shipment delivery alone
+  doesn’t confirm refund delivery.
+
+A buyer can open the form before the refund notice arrives and get `CLOSED`
+when submitting it afterwards.
+
 ## Sending requests
 
 The [hourly job](../src/requests.ts) sends one request per eligible shipped
 order. Each product has its own link to the store's `/review` page. Links
-last 60 days. Only the SHA-256 hash of the secret is stored.
+last up to 60 days. Only the SHA-256 hash of the secret is stored.
 
 - A missing sender or site address leaves the request pending. Check **Reviews**
   for the cause.
@@ -71,8 +92,8 @@ last 60 days. Only the SHA-256 hash of the secret is stored.
 ## Reminders
 
 The same delivery rules apply to the single reminder. It includes only
-unreviewed products, each with a new 60-day link. Original links keep
-their own expiry. A buyer who reviewed everything gets no reminder.
+unreviewed products, each with a new link valid for up to 60 days. Original
+links keep their own expiry. A buyer who reviewed everything gets no reminder.
 Reviews does not track opens.
 
 The hourly job sends at most 25 emails, requests first. It skips requests
@@ -100,8 +121,8 @@ Neither returns order details or a buyer email.
 
 - `POST write` takes `{ o, p, k }` from the link. An `open` response includes
   `productId`, `productName`, `name`, `anonymousName`, `bodyMax` and `nameMax`.
-  A review already submitted for this product and order returns state `done`.
-  A closed link returns error code `CLOSED`.
+  An active link for a product already reviewed on this order returns `done`.
+  A closed link returns `CLOSED`, even if the review is still public.
 - `POST send` takes `{ o, p, k, stars, body, name }` and stores the review once.
   The result is `sent`, `held` when approval is required, or `done` for a repeat.
   Handle errors `CLOSED`, `STARS`, `LONG`, `NAME` and `CHARS`.

@@ -1,6 +1,10 @@
 **Who can write a review?**
 
-Only a buyer, from the link in their review email. Each link is for one product in one order, works for 60 days and takes one review.
+Only a buyer, from the link in their review email. Each link is for one product in one order, works for up to 60 days and takes one review.
+
+**What happens if I refund an order?**
+
+Once Courier reports a full or partial refund from Commerce 0.10.0 or later, Reviews skips any pending request or reminder and closes all review links for that order. Buyers can still stop future review emails. Published reviews and ratings stay in place.
 
 **Where do the emails come from?**
 
