@@ -169,6 +169,9 @@ The service accepts public repositories only. See the
 [release evidence](proof/registry-release-authority/) for how it verifies the
 repository and workflow before writing.
 
+After Registry verification, the workflow mirrors the verified tag to
+`@dinkuskit/reviews` on npm using OIDC Trusted Publishing.
+
 ## Pull requests
 
 Every pull request to `main` runs CI and gets a ClawSweeper review. Only the reviewed commit may merge.
