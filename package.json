@@ -3,7 +3,6 @@
   "version": "0.2.0",
   "description": "Product ratings and reviews for DinkusKit stores on EmDash",
   "type": "module",
-  "private": true,
   "engines": {
     "node": ">=24.15.0 <25"
   },
@@ -30,13 +29,25 @@
     "type": "git",
     "url": "git+https://github.com/dinkuskit/reviews.git"
   },
+  "homepage": "https://github.com/dinkuskit/reviews#readme",
+  "bugs": {
+    "url": "https://github.com/dinkuskit/reviews/issues"
+  },
+  "keywords": ["emdash", "emdash-plugin", "dinkuskit", "reviews", "ratings"],
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
       "default": "./dist/index.mjs"
     },
-    "./sandbox": "./dist/plugin.mjs"
+    "./sandbox": {
+      "types": "./dist/plugin.d.mts",
+      "default": "./dist/plugin.mjs"
+    }
   },
   "peerDependencies": {
     "emdash": "1.8.0"

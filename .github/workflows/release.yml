@@ -27,6 +27,8 @@ jobs:
       contents: read
       id-token: write # The audience-bound GitHub OIDC token the release service checks.
       attestations: write # Signs the bundle's build provenance.
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Check repository visibility
         if: ${{ github.event.repository.visibility != 'public' }}
@@ -122,3 +124,17 @@ jobs:
           node .github/scripts/verify-registry-release.mjs \
             "$PUBLISHER_DID" "$EMDASH_RELEASE_SELECTOR" "$BUNDLE_FILE" \
             --media-manifest .emdash-release/emdash-plugin.jsonc
+
+  # Mirrors the verified version tag to @dinkuskit/reviews on npm via OIDC Trusted Publishing
+  # once the primary EmDash Registry publish succeeds.
+  publish-npm:
+    name: Publish @dinkuskit/reviews to npm from the version tag
+    needs: [publish]
+    uses: dinkuskit/.github/.github/workflows/npm-publish.yml@93b06d027d6041d119c7b07643074a3551a16cc5
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      version: ${{ needs.publish.outputs.version }}
+      release_mode: stable
+      build_script: build
