@@ -152,6 +152,8 @@ export function reviewPage(id: string, review: Review, toast?: Toast, failure?: 
   actions.elements.push({ type: "button", label: "Update the product's rating", action_id: `refresh:${id}` });
   actions.elements.push({ type: "button", label: "Back to reviews", action_id: "list", value: "all" });
   blocks.push(actions, { type: "divider" });
+  if (review.draftReply) blocks.push(header("Suggested reply · not published"), section(review.draftReply),
+    context("Review the suggestion and copy what you want into your public reply. Saving a reply clears the suggestion."));
   if (error && failure?.at === "reply") blocks.push(error);
   blocks.push({ type: "form", block_id: `reply-${id}`,
     fields: [{ type: "text_input", action_id: "reply", label: "Your public reply", multiline: true,

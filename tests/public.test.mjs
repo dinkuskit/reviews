@@ -12,7 +12,8 @@ const open = name => ({ ...plugin.routes[name], handler: async (route, ctx) => {
 const rating = open("rating"), list = open("list");
 
 test("the plugin has the admin route, two read-only public routes and the buyer's review page", () => {
-  assert.deepEqual(Object.keys(plugin.routes), ["admin", "rating", "courier/inbox", "write", "send", "list"]);
+  assert.deepEqual(Object.keys(plugin.routes), ["admin", "rating", "courier/inbox", "write", "send", "list",
+    "mcp/list", "mcp/summary", "mcp/draft-reply", "mcp/moderate"]);
   assert.deepEqual(Object.keys(plugin.routes).filter(name => plugin.routes[name].public), ["rating", "write", "send", "list"]);
   for (const route of [rating, list]) {
     assert.equal(route.public, true);

@@ -27,7 +27,7 @@
   "capabilities": ["email:send"],
   "storage": {
     "reviews": {
-      "indexes": ["productId", "status", "createdAt", ["productId", "status"]],
+      "indexes": ["productId", "status", "stars", "createdAt", ["productId", "status"]],
       "uniqueIndexes": [["orderId", "productId"]]
     },
     "shipped": {
@@ -48,6 +48,13 @@
     }
   },
   "admin": {
+    "settingsSchema": {
+      "reviews_moderation_key": {
+        "type": "secret",
+        "label": "Review moderation approval key",
+        "description": "Dedicated to signed MCP moderation. Leave unset to disable MCP approval and hiding."
+      }
+    },
     "pages": [
       { "path": "/reviews", "label": "Reviews", "icon": "star" }
     ]
