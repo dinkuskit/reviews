@@ -37,3 +37,6 @@
 {"action": "decision_locked", "at": "2026-12-22T05:35:10+00:00", "data": {"decision_id": "reviews-shipped-order-inbox-20261122"}, "event_id": "6252e4ae-2329-4e43-abd1-c19261966170"}
 {"action": "decision_proposed", "at": "2026-12-29T04:17:23+00:00", "data": {"decision_id": "reviews-order-refunded-policy-20261228"}, "event_id": "dec07ff3-3715-49d1-a9d1-60f03a1fb291"}
 {"action": "decision_locked", "at": "2026-12-29T04:17:23+00:00", "data": {"decision_id": "reviews-order-refunded-policy-20261228"}, "event_id": "ff85a5c0-e6e8-4d3e-a3c4-e9c75b3dce60"}
+{"action": "focus_started", "at": "2027-01-01T12:28:06+00:00", "data": {"cadence": "sequential", "domain": "native-mcp"}, "event_id": "25f50474-f441-4b1e-a886-49070d03796b"}
+{"action": "decision_proposed", "at": "2027-01-01T12:28:06+00:00", "data": {"decision_id": "reviews-native-mcp-20270101"}, "event_id": "8562d85c-17c8-421d-9247-d779ad6e2b4f"}
+{"action": "decision_locked", "at": "2027-01-01T12:28:06+00:00", "data": {"decision_id": "reviews-native-mcp-20270101"}, "event_id": "33ffa491-82fe-4c7a-b8d6-0d55ffabf84f"}

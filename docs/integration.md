@@ -23,6 +23,56 @@ review or edit its stars, text, author or date.
 | Send requests after shipping | On, after 14 days | Off or 1–90 days |
 | Remind the buyer once | On, after 7 days | Off or 1–10 days |
 
+## Native MCP tools
+
+Enable the plugin’s tools in EmDash 1.8.0 and grant the caller
+`mcp:tools:dinkus-reviews`. EmDash prefixes the names below with
+`dinkus-reviews__`. All four use private POST routes and require a bound
+Editor or Administrator. The tools never return shopper names, free text,
+contact details, order IDs or approval material.
+
+- `reviews_list`: optionally filter by `productId`, `status` (`pending`,
+  `published`, `hidden` or `spam`) and `rating` (1–5). Pass `limit` (1–20)
+  and follow `nextCursor` as `cursor` until null. Each result has only
+  `id`, `productId`, `status`, `stars` and `revision`.
+- `reviews_summary`: pass `productId` for the published `average`, `count`,
+  `counts` in one-to-five-star order, and the product’s `pending` count.
+  A product without published reviews has a null average. A legacy rating
+  can have null `counts` until background reconciliation finishes.
+- `reviews_draft_reply`: pass `id`, `expectedRevision` from the list and
+  `body` (1–2,000 characters). Staff see the suggestion separately in
+  **Reviews**. Saving a public reply there clears the suggestion. Neither
+  saving a draft nor approving a review publishes the draft.
+- `reviews_moderate`: **Administrator only**, disabled until the store
+  provisions an independent approval signer. The only actions are `approve`
+  (publish) and `hide`. A stale revision requires another human review.
+
+### Moderation signer contract
+
+Configure a dedicated random 32-byte key as 64 lowercase hex characters in
+`reviews_moderation_key` (an EmDash secret setting) and in a store-controlled
+signer **outside MCP**. Never supply the key to an agent. The signer must show
+an authenticated human the exact review revision and action and require
+explicit confirmation. The plugin verifies approvals; it does not issue them.
+
+Choose `expires` as a Unix timestamp in whole seconds no more than 300 seconds
+away, and `idempotencyKey` as 16 fresh random bytes in lowercase hex. Compute
+`approval` as lowercase hex HMAC-SHA-256 with the decoded key over the UTF-8
+bytes of:
+
+```js
+JSON.stringify(["reviews_moderate", siteUrl, userId, id, action, expectedRevision, expires, idempotencyKey])
+```
+
+`siteUrl` and `userId` must exactly match the host’s site URL and calling
+Administrator ID. Send only `id`, `action`, `expectedRevision`, `expires`,
+`idempotencyKey` and `approval` to the tool. Retry the **same** request while
+valid. A receipt saved with the review returns the original decision without
+undoing later edits. The rating is a separate conditional write: if interrupted,
+a retry recounts published reviews rather than applying the delta twice. The
+hourly reconciliation also repairs interrupted updates. For an expired approval,
+reload the review and obtain a new approval with a fresh `idempotencyKey`.
+
 ## Reading reviews
 
 - `GET rating?product=<id>` returns a rating or `null`.
@@ -37,8 +87,9 @@ approval, hidden or marked as spam.
 [`src/rating.ts`](../src/rating.ts) accepts whole stars from 1 to 5. It
 returns the published count and average to one decimal place in UCP's
 `rating` format. A product with no published reviews has no rating.
-Publishing, hiding, flagging spam or refreshing a rating recalculates it,
-even when the review's status stays the same.
+Publishing or removing a published review updates the star counts incrementally.
+Repeating a status action on the staff page or explicitly refreshing the rating
+recounts published reviews.
 
 ## Receiving shipments
 

@@ -4,10 +4,10 @@
   "current_focus": {
     "cadence": "sequential",
     "confirmed": false,
-    "domain": "first-build",
-    "started_at": "2026-12-22T05:35:10+00:00",
+    "domain": "native-mcp",
+    "started_at": "2027-01-01T12:28:06+00:00",
     "status": "grilling",
-    "summary": "Reopen reviews-shipped-order-inbox-20261122: EmDash sandbox limits plugin invocations to 30 bridge calls; a 50-item shipped-order batch requires 52 calls and fails before advancing its bookmark."
+    "summary": "Scope native Reviews tools to private metadata reads, unpublished reply suggestions and separately approved moderation. Preserve buyer-only authorship, the public storefront contract and incremental ratings."
   },
   "decisions": [
     {
@@ -740,6 +740,57 @@
       "superseded_by": null,
       "updated_at": "2026-12-29T04:17:23+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": "git:f6cd8e9a85f5e3b94c4acbf027d10bec1f0d645a",
+      "candidate_refs": [
+        "file:src/mcp.ts",
+        "file:tests/mcp.test.mjs"
+      ],
+      "choice": "Expose four private POST tools in the EmDash 1.8 sandbox. Bound Editors and Administrators may use reviews_list (product, status and star filters; at most 20 results per page; only review ID, product ID, status, stars and revision) and reviews_summary (stored product average, published count, one-to-five-star counts when available and pending count). Both are read-only. No tool returns shopper identity, email, order details, free text or approval material. reviews_draft_reply saves a revision-checked, private, unpublished suggestion in the store. Only staff saving a public reply in Reviews can publish reply text; moderation never publishes a draft. reviews_moderate is Administrator-only and limited to approve or hide. It stays disabled until the store provisions the dedicated reviews_moderation_key secret and an independent signer outside MCP. After explicit human confirmation the signer binds the tool, site, calling Administrator, review, action, expected revision, expiry and idempotency key with HMAC-SHA-256 as specified in docs/integration.md. Approvals expire within 300 seconds. Only verified expired approvals receive reapproval guidance. Commit visibility and a durable per-review receipt with one revision CAS. Exact retries must not undo later edits or double-count stars. Maintain the separate incremental rating CAS and recover interrupted updates by recount or reconciliation. Never edit buyer content or expand public access.",
+      "context_ref": "file:docs/integration.md#native-mcp-tools",
+      "created_at": "2027-01-01T12:28:06+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "reviews-who-may-review-20261122",
+        "reviews-publish-default-20261122",
+        "reviews-records-in-store-20261122",
+        "reviews-public-read-20261122",
+        "reviews-review-content-20261122",
+        "reviews-catalog-rating-per-store-20261122"
+      ],
+      "domain": "native-mcp",
+      "history": [
+        {
+          "at": "2027-01-01T12:28:06+00:00",
+          "choice": "Expose four private POST tools in the EmDash 1.8 sandbox. Bound Editors and Administrators may use reviews_list (product, status and star filters; at most 20 results per page; only review ID, product ID, status, stars and revision) and reviews_summary (stored product average, published count, one-to-five-star counts when available and pending count). Both are read-only. No tool returns shopper identity, email, order details, free text or approval material. reviews_draft_reply saves a revision-checked, private, unpublished suggestion in the store. Only staff saving a public reply in Reviews can publish reply text; moderation never publishes a draft. reviews_moderate is Administrator-only and limited to approve or hide. It stays disabled until the store provisions the dedicated reviews_moderation_key secret and an independent signer outside MCP. After explicit human confirmation the signer binds the tool, site, calling Administrator, review, action, expected revision, expiry and idempotency key with HMAC-SHA-256 as specified in docs/integration.md. Approvals expire within 300 seconds. Only verified expired approvals receive reapproval guidance. Commit visibility and a durable per-review receipt with one revision CAS. Exact retries must not undo later edits or double-count stars. Maintain the separate incremental rating CAS and recover interrupted updates by recount or reconciliation. Never edit buyer content or expand public access.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "reviews-native-mcp-20270101",
+      "implementation_ref": null,
+      "question": "What may a native MCP caller read, suggest or change in Reviews, and who authorizes a visibility change?",
+      "rationale": "Plugin-wide tool access is not consent to publish. Metadata-only reads protect buyers, private drafts keep staff in control of replies, and independent approval plus revision checks and durable receipts protect live ratings from stale or repeated commands.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2027-01-01T12:28:06+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -753,5 +804,5 @@
   "status": "active",
   "title": "DinkusKit Reviews: charter and first version",
   "track_id": "gt-20261115002337-5dec4e",
-  "updated_at": "2026-12-29T04:17:23+00:00"
+  "updated_at": "2027-01-01T12:28:06+00:00"
 }

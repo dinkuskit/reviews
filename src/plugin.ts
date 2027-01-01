@@ -1,5 +1,6 @@
 import { pluginResponse, type PluginContext, type SandboxedPlugin, type SandboxedRouteContext } from "emdash/plugin";
 import { reviewsAdmin } from "./admin.js";
+import { draftTool, listTool, moderateTool, reviewsMcp, summaryTool } from "./mcp.js";
 import { courierInbox } from "./inbox.js";
 import { PublicInputError, publicRating, publicReviews } from "./public.js";
 import { ensureRequestsTask, sendDue, REQUESTS_TASK } from "./requests.js";
@@ -28,6 +29,7 @@ const read = (answer: (route: SandboxedRouteContext, ctx: PluginContext) => Prom
  * own email sender. The buyer writes the review on the store's /review page, which reads and posts here.
  */
 const plugin: SandboxedPlugin = {
+  mcp: reviewsMcp,
   hooks: {
     "plugin:activate": async (_event, ctx) => {
       await ensureRequestsTask(ctx, true);
@@ -49,6 +51,10 @@ const plugin: SandboxedPlugin = {
     write: { public: true, methods: ["POST"], handler: writePage },
     send: { public: true, methods: ["POST"], handler: sendReview },
     list: { public: true, methods: ["GET"], response: "raw", request: { body: "none" }, handler: read(publicReviews) },
+    "mcp/list": { public: false, permission: "content:edit_any", methods: ["POST"], handler: listTool },
+    "mcp/summary": { public: false, permission: "content:edit_any", methods: ["POST"], handler: summaryTool },
+    "mcp/draft-reply": { public: false, permission: "content:edit_any", methods: ["POST"], handler: draftTool },
+    "mcp/moderate": { public: false, permission: "plugins:manage", methods: ["POST"], handler: moderateTool },
   },
 };
 

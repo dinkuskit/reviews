@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 // backend over the 128 KiB per-file cap (RFC 0001) fails the build instead of a
 // later install. bundlePlugin enforces the limit; this reports the headroom.
 const REGISTRY_FILE_LIMIT_BYTES = 128 * 1024;
+const BACKEND_BUDGET_BYTES = 120 * 1024;
 const directory = resolve(".tmp/registry-bundle");
 await rm(directory, { recursive: true, force: true });
 const extracted = resolve(directory, "extracted");
@@ -17,6 +18,10 @@ execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
 const backend = await readFile(resolve(extracted, "backend.js"));
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
 if (manifest.id !== "dinkus-reviews") throw new Error(`unexpected plugin id ${manifest.id}`);
+if (backend.byteLength >= BACKEND_BUDGET_BYTES) throw new Error(`Reviews backend must stay below ${BACKEND_BUDGET_BYTES} bytes`);
+if (/\b(?:react(?:-dom)?|kumo)\b|react\.(?:element|transitional\.element)|__REACT_DEVTOOLS_GLOBAL_HOOK__/i.test(backend.toString())) {
+  throw new Error("The sandbox must not include React or Kumo");
+}
 // Four public routes: two read-only GETs of what a shopper already sees (reviews-public-read-20261122),
 // and the buyer's review page with its form, which need the secret from the request email.
 // No network host, and one capability: handing the request email to the store's own sender

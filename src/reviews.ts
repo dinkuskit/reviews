@@ -31,6 +31,10 @@ export interface Review {
   createdAt: string;
   /** The order the buyer reviewed from; never shown to shoppers. */
   orderId: string;
+  /** Private suggestion, never a public reply. */
+  draftReply?: string;
+  /** Per-review command digests. A pending digest still needs a rating check. */
+  moderationReceipts?: Record<string, string>;
   /** The owner's one public reply. */
   reply?: { body: string; at: string };
 }
@@ -45,7 +49,7 @@ interface Collection<T> {
   query(options?: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc">; limit?: number; cursor?: string }):
     Promise<{ items: { id: string; data: T }[]; cursor?: string; hasMore: boolean }>;
   getVersioned(id: string): Promise<{ value: T; revision: string } | null>;
-  compareAndSet(id: string, expectedRevision: string | null, data: T): Promise<{ applied: boolean }>;
+  compareAndSet(id: string, expectedRevision: string | null, data: T): Promise<{ applied: true; revision: string } | { applied: false }>;
 }
 
 const reviews = (ctx: PluginContext) => (ctx.storage as unknown as { reviews: Collection<unknown> }).reviews;
@@ -65,10 +69,23 @@ export function review(value: unknown): Review | null {
   if (!STATUSES.includes(row.status as Status)) return null;
   const reply = typeof row.reply === "object" && row.reply !== null ? row.reply as Record<string, unknown> : null;
   const replyBody = reply ? clean(reply.body, REPLY_MAX) : null;
+  const draftReply = clean(row.draftReply, REPLY_MAX);
+  const receipts = row.moderationReceipts;
+  const moderationReceipts = receipts && typeof receipts === "object" ? Object.fromEntries(
+    Object.entries(receipts).filter(([key, value]) => /^[a-f0-9]{32}$/.test(key) && typeof value === "string" && /^(pending:)?[a-f0-9]{64}$/.test(value)),
+  ) : undefined;
   return {
     productId, productName, stars: row.stars as number, body, name, status: row.status as Status, createdAt, orderId,
+    ...(draftReply ? { draftReply } : {}),
+    ...(moderationReceipts ? { moderationReceipts } : {}),
     ...(replyBody && typeof reply?.at === "string" ? { reply: { body: replyBody, at: reply.at } } : {}),
   };
+}
+
+export async function readVersionedReview(ctx: PluginContext, id: string) {
+  const stored = await reviews(ctx).getVersioned(id);
+  const value = stored && review(stored.value);
+  return value ? { value, revision: stored.revision } : null;
 }
 
 export async function readReview(ctx: PluginContext, id: string): Promise<Review | null> {
@@ -95,7 +112,7 @@ export async function readReviews(ctx: PluginContext, ids: string[]): Promise<Ma
 export interface Listed { id: string; review: Review }
 
 /** Reviews newest first, a page at a time, for one product and/or status. */
-export async function listReviews(ctx: PluginContext, where: { productId?: string; status?: Status }, cursor?: string, limit = PAGE):
+export async function listReviews(ctx: PluginContext, where: { productId?: string; status?: Status; stars?: number }, cursor?: string, limit = PAGE):
   Promise<{ items: Listed[]; cursor?: string }> {
   let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
   try {
@@ -161,11 +178,23 @@ export async function readRating(ctx: PluginContext, productId: string): Promise
   return found && found.count > 0 ? { value: found.value, scale_min: SCALE_MIN, scale_max: SCALE_MAX, count: found.count } : null;
 }
 
+/** Read only. Legacy nonempty ratings have no histogram until reconciliation. */
+export async function ratingSummary(ctx: PluginContext, productId: string) {
+  const found = kept(await ratings(ctx).get(productId));
+  const pending = await reviews(ctx).count({ productId, status: "pending" });
+  return {
+    productId, pending, count: found?.count ?? 0,
+    average: found?.count ? found.value : null,
+    counts: found?.count ? found.counts ?? null : emptyStarCounts(),
+  };
+}
+
 /** How often a refresh starts again when another one finished first. Bounded to stay inside the 30-call bridge budget. */
 const REFRESH_TRIES = 3;
+const REFRESH_PAGE = 100;
 const RATING_NOT_SAVED = "The product's rating could not be brought up to date; try again.";
 
-export interface RatingBudget { used: number; limit: number }
+export interface RatingBudget { used: number; limit: number; dirtyLimit?: number }
 
 /** The page token could not be read. The public routes answer 400; the owner's page shows the newest reviews. */
 export class ReviewCursorError extends Error {
@@ -306,7 +335,7 @@ export async function refreshRating(
       scanned += 1;
       let page: Awaited<ReturnType<Collection<unknown>["query"]>>;
       try {
-        page = await reviews(ctx).query({ where: { productId, status: "published" }, limit: 100, ...(cursor ? { cursor } : {}) });
+        page = await reviews(ctx).query({ where: { productId, status: "published" }, limit: REFRESH_PAGE, ...(cursor ? { cursor } : {}) });
       } catch (error) {
         if (cursorRejected(error)) throw new Error(RATING_NOT_SAVED);
         throw error;
@@ -704,25 +733,36 @@ async function updateWithDirtyFallback(
   try {
     await run(budget);
   } catch (error) {
+    if (budget.dirtyLimit) budget.limit = budget.dirtyLimit;
     await markRatingDirty(ctx, productId, budget);
     throw error;
   }
 }
 
-/**
- * Changes one review with a write that only lands if nobody changed it meanwhile, then brings the
- * product's rating up to date when the status changed. With `bringRatingUpToDate`, the rating is
- * worked out again from the published reviews even when the review was already in the asked-for
- * state, so a retry finishes a rating write that failed the first time. Returns the review as
- * saved, or null when it is gone or just changed.
- */
-async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review, bringRatingUpToDate = false): Promise<Review | null> {
-  const budget: RatingBudget = { used: 1, limit: 30 };
-  const stored = await reviews(ctx).getVersioned(id);
-  const current = stored ? review(stored.value) : null;
-  if (!stored || !current) return null;
-  const next = edit(current);
-  const already = next.status === current.status;
+/** Defer signed moderation before the review CAS if a known rebuild cannot fit. */
+async function checkRatingBudget(ctx: PluginContext, current: Review, publishing: boolean, before: VersionedRating, budget: RatingBudget) {
+  const { productId } = current;
+  const parsed = kept(before?.value);
+  const delta = publishing ? 1 : -1;
+  // Reserve one preflight read, review CAS, dirty-state lookup and rating CAS.
+  const capacity = (budget.limit - budget.used - 4) * REFRESH_PAGE;
+  if (!parsed?.counts || (!publishing && !parsed.counts[current.stars - 1])) {
+    budget.used++;
+    const count = await reviews(ctx).count({ productId, status: "published" });
+    if (count + delta > capacity) {
+      await markRatingDirty(ctx, productId, budget);
+      throw new Error(RATING_NOT_SAVED);
+    }
+  } else if (parsed.count + delta > capacity) {
+    budget.used++;
+    const state = parseReconcileState(await ctx.kv.get(RATING_RECONCILE));
+    if (isProductDirty(state, productId)) throw new Error(RATING_NOT_SAVED);
+  }
+}
+
+/** Take the rating snapshot before the review CAS, then apply a delta only for its winner. */
+async function commitReview(ctx: PluginContext, id: string, revision: string, current: Review, next: Review,
+  budget: RatingBudget, preflight = false) {
   const wasPublished = current.status === "published";
   const nowPublished = next.status === "published";
   const ratingChanges = wasPublished !== nowPublished;
@@ -730,9 +770,25 @@ async function change(ctx: PluginContext, id: string, edit: (current: Review) =>
   if (ratingChanges) {
     budget.used += 1;
     beforeRating = await ratings(ctx).getVersioned(current.productId);
+    if (preflight) await checkRatingBudget(ctx, current, nowPublished, beforeRating, budget);
   }
   budget.used += 1;
-  if (!(await reviews(ctx).compareAndSet(id, stored.revision, next)).applied) {
+  const saved = await reviews(ctx).compareAndSet(id, revision, next);
+  if (!saved.applied) return null;
+  if (ratingChanges) {
+    await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
+      applyRatingDelta(ctx, next.productId, current.stars, nowPublished ? 1 : -1, reserved, beforeRating).then(() => undefined));
+  }
+  return saved.revision;
+}
+
+/** The owner's page can repeat a status action to repair an interrupted rating write. */
+async function change(ctx: PluginContext, id: string, edit: (current: Review) => Review, bringRatingUpToDate = false): Promise<Review | null> {
+  const budget: RatingBudget = { used: 1, limit: 30 };
+  const stored = await readVersionedReview(ctx, id);
+  if (!stored) return null;
+  const current = stored.value, next = edit(current);
+  if (!await commitReview(ctx, id, stored.revision, current, next, budget)) {
     if (!bringRatingUpToDate) return null;
     budget.used += 1;
     const latest = await readReview(ctx, id);
@@ -741,10 +797,7 @@ async function change(ctx: PluginContext, id: string, edit: (current: Review) =>
       refreshRating(ctx, latest.productId, reserved).then(() => undefined));
     return latest;
   }
-  if (ratingChanges) {
-    await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
-      applyRatingDelta(ctx, next.productId, current.stars, nowPublished ? 1 : -1, reserved, beforeRating).then(() => undefined));
-  } else if (bringRatingUpToDate && already) {
+  if (bringRatingUpToDate && next.status === current.status) {
     await updateWithDirtyFallback(ctx, next.productId, budget, reserved =>
       refreshRating(ctx, next.productId, reserved).then(() => undefined));
   }
@@ -767,9 +820,53 @@ export function setReply(ctx: PluginContext, id: string, text: string, now: stri
   const body = clean(text.trim(), REPLY_MAX);
   if (body === null) return Promise.resolve(null);
   return change(ctx, id, current => {
-    const { reply: _old, ...rest } = current;
+    const { reply: _old, draftReply: _draft, ...rest } = current;
     return body ? { ...rest, reply: { body, at: now } } : rest;
   });
+}
+
+/** A suggestion cannot replace the live reply or change visibility. */
+export async function saveDraft(ctx: PluginContext, id: string, revision: string, text: string) {
+  const draftReply = clean(text.trim(), REPLY_MAX);
+  if (!draftReply) return null;
+  const stored = await readVersionedReview(ctx, id);
+  if (!stored || stored.revision !== revision) return false;
+  return (await reviews(ctx).compareAndSet(id, revision, { ...stored.value, draftReply })).applied;
+}
+
+/**
+ * The signed revision, status and receipt are one CAS, not a check followed by setStatus.
+ * A lost CAS may only replay the identical command. A retry after an interrupted delta
+ * recounts current published reviews, never reapplies a delta or restores an old status.
+ */
+export async function moderateReview(ctx: PluginContext, id: string, expectedRevision: string,
+  status: "published" | "hidden", key: string, digest: string): Promise<boolean> {
+  // One settings read before entry. Reserve a receipt completion CAS or a dirty queue write.
+  const budget = { used: 2, limit: 27, dirtyLimit: 30 };
+  let stored = await readVersionedReview(ctx, id);
+  if (!stored) return false;
+  const pending = `pending:${digest}`;
+  const receipt = (row: Review, value: string) => ({ ...row, moderationReceipts: { ...row.moderationReceipts, [key]: value } });
+  if (stored.revision === expectedRevision && !stored.value.moderationReceipts?.[key]) {
+    const changesRating = (stored.value.status === "published") !== (status === "published");
+    const next = receipt({ ...stored.value, status }, changesRating ? pending : digest);
+    const revision = await commitReview(ctx, id, expectedRevision, stored.value, next, budget, true);
+    if (revision) {
+      if (changesRating) await reviews(ctx).compareAndSet(id, revision, receipt(next, digest));
+      return true;
+    }
+    budget.used++;
+    stored = await readVersionedReview(ctx, id);
+    if (!stored) return false;
+  }
+  const prior = stored.value.moderationReceipts?.[key];
+  if (prior !== pending) return prior === digest;
+  const { productId } = stored.value;
+  await updateWithDirtyFallback(ctx, productId, budget, reserved =>
+    refreshRating(ctx, productId, reserved).then(() => undefined));
+  // If another edit won this CAS, leave pending in place rather than overwrite it.
+  await reviews(ctx).compareAndSet(id, stored.revision, receipt(stored.value, digest));
+  return true;
 }
 
 /**
